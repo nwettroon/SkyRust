@@ -402,6 +402,20 @@ enum RecorderCmd {
     },
 }
 
+/// Generation counter incremented whenever a new utterance starts or resumes after a brief pause.
+/// Used to discard stale speculative pre-silence transcriptions cleanly.
+static LAST_VAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SPEC_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<(u64, Vec<u8>)>> =
+    std::sync::OnceLock::new();
+
+pub fn current_vad_gen() -> u64 {
+    LAST_VAD_GEN.load(Ordering::SeqCst)
+}
+
+pub fn set_speculative_sender(tx: tokio::sync::mpsc::UnboundedSender<(u64, Vec<u8>)>) {
+    let _ = SPEC_TX.set(tx);
+}
+
 impl AudioRecorder {
     pub fn new(
         vad_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
@@ -443,6 +457,8 @@ impl AudioRecorder {
                 let mut silent_ms: u64 = 0;
                 let mut speech_ms: u64 = 0;
                 let mut short_sent = false;
+                let mut spec_sent = false;
+                let mut speech_gen: u64 = 0;
                 // Nemotron listens along while the user is still talking
                 let mut along: Option<crate::nemotron::Live> = None;
                 let mut told = 0;
@@ -594,6 +610,9 @@ impl AudioRecorder {
                                     let _ = btx.send(());
                                 }
                                 in_speech = true;
+                                speech_gen = LAST_VAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                                short_sent = false;
+                                spec_sent = false;
                                 vh_flag.store(true, Ordering::Relaxed);
                                 utterance = std::mem::take(&mut preroll);
                                 along = crate::nemotron::Live::begin(sample_rate).and_then(|mut l| l.feed(&utterance).then_some(l));
@@ -626,6 +645,9 @@ impl AudioRecorder {
                                         let _ = btx.send(());
                                     }
                                     in_speech = true;
+                                    speech_gen = LAST_VAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                                    short_sent = false;
+                                    spec_sent = false;
                                     vh_flag.store(true, Ordering::Relaxed);
                                     utterance.clear();
                                     utterance.extend_from_slice(&preroll);
@@ -646,13 +668,33 @@ impl AudioRecorder {
                             if rms < level * 0.72 {
                                 silent_ms += chunk_ms;
                             } else {
+                                if silent_ms > 0 {
+                                    // User resumed speaking: invalidate any speculative transcription.
+                                    speech_gen = LAST_VAD_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                                }
                                 silent_ms = 0;
                                 short_sent = false;
+                                spec_sent = false;
                             }
                             if silent_ms >= 250 && !short_sent && speech_ms - silent_ms.min(speech_ms) <= 1500 {
                                 short_sent = true;
                                 if let (Some(tx), Ok(wav)) = (&short_tx, encode_16k_mono_wav(&utterance, sample_rate)) {
                                     let _ = tx.send(wav);
+                                }
+                            }
+                            // Speculative pre-silence STT for non-streaming backends (Arabic Whisper/Cohere):
+                            // begins transcribing at 380ms of silence so text is ready when vad_silence_ms ends.
+                            if silent_ms >= 380
+                                && !spec_sent
+                                && along.is_none()
+                                && vad_silence_ms >= 600
+                                && utterance.len() >= (sample_rate as usize * 350) / 1000
+                            {
+                                spec_sent = true;
+                                if let (Some(stx), Ok(wav)) =
+                                    (SPEC_TX.get(), encode_16k_mono_wav(&utterance, sample_rate))
+                                {
+                                    let _ = stx.send((speech_gen, wav));
                                 }
                             }
 

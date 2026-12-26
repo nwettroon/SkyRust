@@ -25,6 +25,11 @@
 | "set the computer volume to 30" | Volume, brightness, Bluetooth, settings |
 | "what do you see on my screen" | Looks and tells you |
 | "send a message to Sara that I am late" | Finds the chat, checks that it is hers, then sends |
+| "split the screen between Chrome and Discord" | Puts open windows side by side, in corners, or all in a grid |
+| "make the browser 30 percent wider" | Any size: a little, a lot, a percentage, or 900 by 600 |
+| "sort my desktop icons" | By type, name, date or size. "Put them back" undoes it, for windows too |
+| "which one do you mean?" | Marks on the screen what it was talking about |
+| "skip 35 seconds" | Moves the video by exactly that much |
 | "show me the desktop" | Minimise, maximise, close windows |
 | "tell me a joke" | Talks with you |
 
@@ -98,6 +103,7 @@ Known commands never wait for the model. For the rest, the names of buttons come
 | `src/brain.rs`, `src/brain.txt` | Turns words into steps |
 | `src/sense.rs`, `src/message.rs` | Checks what the model said |
 | `src/uia.rs`, `src/target.rs` | Finds things on the screen |
+| `src/tile.rs`, `src/desk.rs` | Arranges windows and desktop icons |
 | `src/gui.rs`, `src/intro.rs` | The window and the introduction |
 | `src/voice.rs`, `src/nemotron.rs`, `src/supertonic.rs` | Hearing and speaking |
 

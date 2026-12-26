@@ -12,10 +12,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::Gdi::GetStockObject;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, KillTimer,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer,
     PostMessageW, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_COLORKEY, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_COLORKEY, MSG,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_DESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -193,12 +193,9 @@ unsafe extern "system" fn cursor_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CURSOR_MOVE => {
-            let sw = GetSystemMetrics(SM_CXSCREEN).max(1);
-            let sh = GetSystemMetrics(SM_CYSCREEN).max(1);
             let xn = (wparam.0 as i32).clamp(0, 1000);
             let yn = (lparam.0 as i32).clamp(0, 1000);
-            let px = (xn * sw) / 1000;
-            let py = (yn * sh) / 1000;
+            let (px, py) = crate::screen::norm_to_px(xn, yn);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,

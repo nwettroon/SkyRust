@@ -49,6 +49,10 @@ mod plan;
 mod prefs;
 mod px;
 mod screen;
+mod seek;
+mod locate;
+mod desk;
+mod tile;
 mod system;
 mod target;
 mod world;
@@ -423,6 +427,7 @@ async fn serve(cfg: Config) -> Result<()> {
 
     llama_rt::set_llama_port(cfg.llama_port);
     let state = AppState::new(cfg.clone());
+    agent::register_shared_state(&state);
     orb::set_enabled(cfg.enable_orb);
     orb::start(state.clone());
     state.file_log.log(
@@ -466,6 +471,19 @@ async fn serve(cfg: Config) -> Result<()> {
     let (vad_tx, mut vad_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (barge_tx, mut barge_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (short_tx, mut short_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
+    voice::set_speculative_sender(spec_tx);
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            while let Some((gen, wav)) = spec_rx.recv().await {
+                let st2 = st.clone();
+                tokio::spawn(async move {
+                    web::pretranscribe_speculative(st2, gen, wav).await;
+                });
+            }
+        });
+    }
     {
         let st = state.clone();
         tokio::spawn(async move {

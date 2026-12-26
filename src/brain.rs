@@ -64,7 +64,7 @@ const DO: &[&str] = &[
     "switch_tab", "close_empty_tabs", "copy_link", "back",
     "forward", "refresh", "pause", "play", "next_video", "skip_forward", "skip_back", "fullscreen", "video_louder", "video_quieter",
     "video_mute", "video_unmute", "pc_louder", "pc_quieter", "pc_mute", "pc_unmute", "brighter", "darker", "bluetooth_on", "bluetooth_off",
-    "settings", "open_app", "close_window", "minimize", "maximize", "click", "type", "press", "scroll_down", "scroll_up", "wait", "play_game",
+    "settings", "open_app", "close_window", "minimize", "maximize", "click", "type", "press", "scroll_down", "scroll_up", "wait", "play_game", "find_file", "point_out", "arrange_icons", "move_icon", "restore_icons", "arrange_windows",
 ];
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -91,7 +91,16 @@ pub enum Run {
     /// A command in words, looked up on the screen.
     Words(String),
     App(String),
-    Window(bool),
+    /// The open windows: size and place. `None`: it did not say what to do with them.
+    Tile(Option<crate::tile::Order>),
+    /// Seconds on in the video, less than zero for back.
+    Seek(i32),
+    /// A file or folder of this PC.
+    Find(String),
+    /// What is to be marked on the screen; empty: what was talked about.
+    Point(String),
+    /// The places of the icons on the desktop. `None`: it did not say which one or where to.
+    Desk(Option<crate::desk::Order>),
     Wait(Duration),
     Game,
 }
@@ -218,6 +227,11 @@ fn number(text: &str) -> Option<i32> {
     digits.parse().ok()
 }
 
+/// "35", "35 seconds" or "a minute"; without a number it is the step of the player.
+fn seconds(text: &str) -> i32 {
+    crate::seek::amount(text).or_else(|| number(text)).filter(|n| *n > 0).unwrap_or(10).min(6 * 3600)
+}
+
 fn hot(keys: &[&str]) -> Action {
     Action::Hotkey { keys: keys.iter().map(|k| k.to_string()).collect() }
 }
@@ -260,8 +274,11 @@ pub fn run(a: &Act) -> Option<Run> {
         "play" => Run::Words("continue the video".into()),
         // YouTube's own keys
         "next_video" => Run::Browser(vec![hot(&["shift", "n"])]),
-        "skip_forward" => Run::Browser(vec![key("l")]),
-        "skip_back" => Run::Browser(vec![key("j")]),
+        "skip_forward" => Run::Seek(seconds(text)),
+        "skip_back" => Run::Seek(-seconds(text)),
+        "find_file" => Run::Find(text.to_string()),
+        "point_out" => Run::Point(text.to_string()),
+        "arrange_icons" | "move_icon" | "restore_icons" => Run::Desk(crate::desk::from_step(&a.what, text)),
         "fullscreen" => Run::Browser(vec![key("f")]),
         "video_louder" => Run::System(Request::VideoVolume(level(20))),
         "video_quieter" => Run::System(Request::VideoVolume(level(-20))),
@@ -287,8 +304,10 @@ pub fn run(a: &Act) -> Option<Run> {
         "open_app" if !text.is_empty() => Run::App(text.to_string()),
         // With its name, when one was said: "close this window" closed whatever was in front
         "close_window" => Run::Words(named("close").filter(|w| crate::intent::close_request(w).is_some()).unwrap_or_else(|| "close this window".into())),
-        "minimize" => Run::Window(false),
-        "maximize" => Run::Window(true),
+        "minimize" if ["everything", "all", "all windows", "كل النوافذ"].contains(&text.to_lowercase().as_str()) => Run::Do(vec![hot(&["win", "d"])]),
+        "minimize" => Run::Tile(crate::tile::from_step(&format!("minimize {text}"))),
+        "maximize" => Run::Tile(crate::tile::from_step(&format!("maximize {text}"))),
+        "arrange_windows" => Run::Tile(crate::tile::from_step(text)),
         "click" => Run::Words(named("click")?),
         "type" if !text.is_empty() => Run::Do(vec![Action::TypeText { text: text.to_string() }]),
         "press" => {

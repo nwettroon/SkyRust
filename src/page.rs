@@ -194,6 +194,24 @@ pub fn refers(goal: &str) -> Option<It> {
     })
 }
 
+/// "Which one?", "يعني اي واحد؟", "حدد لي عليه": what was just talked about is to be shown on the screen. True when nothing
+/// else is named, so that it only makes sense together with what was said before.
+pub fn asks_which(goal: &str) -> bool {
+    const ASK: &[&str] = &[
+        "which", "where", "mark", "highlight", "circle", "point", "show", "اي", "ايهم", "ايهو", "ايهي", "اين", "وين", "وينه", "وينها", "وينهم", "فين", "حدد", "حدده", "حددها", "حددهم", "علم", "اشر", "وريني", "ورني", "توريني", "تحدد", "تحدده",
+        "تحددها", "دلني", "تاشر",
+    ];
+    const SMALL: &[&str] = &[
+        "one", "ones", "of", "them", "do", "did", "you", "mean", "meant", "is", "are", "was", "it", "its", "that", "this", "those", "these", "talking", "about", "exactly", "me", "to", "on", "at", "out", "for", "the", "a", "an", "screen", "please", "ok", "okay",
+        "so", "and", "then", "can", "could", "with", "around", "put", "draw", "i", "what", "see", "saw", "well", "uh", "um", "يعني", "طيب", "واحد", "وحده", "واحده", "منهم", "فيهم", "تقصد", "تقصده", "تقصدها", "قصدك", "هو", "هي", "هم", "بالضبط", "لي",
+        "لنا", "عليه", "عليها", "عليهم", "علي", "الشاشه", "في", "ب", "دائره", "بدائره", "مربع", "بمربع", "علامه", "سهم", "بسهم", "مكانه", "مكانها", "ممكن", "ابغاك", "ابيك", "تقدر", "هذا", "هذي", "ذا", "اللي", "الي", "قلت", "قلته", "تقول", "شفت", "شفته", "لقيت", "لقيته",
+        "و", "ايش", "وش", "بس", "الحين",
+    ];
+    let t = norm(goal);
+    let means = t.len() <= 5 && t.iter().any(|w| matches!(w.as_str(), "تقصد" | "تقصده" | "تقصدها" | "قصدك")) || t.join(" ") == "what do you mean";
+    t.len() <= 14 && (means || t.iter().any(|w| ASK.contains(&w.as_str()))) && t.iter().all(|w| ASK.contains(&w.as_str()) || SMALL.contains(&w.as_str()))
+}
+
 /// What a question like "do you see the share button?" is about.
 pub fn subject(question: &str) -> Option<String> {
     let t = words(question);
@@ -432,6 +450,16 @@ fn fill_clipboard(format: u32, wide: &[u16]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asked_which_one_it_is() {
+        for s in ["which one?", "Which one do you mean?", "what do you mean", "show me which one it is", "point it out for me", "mark it on the screen", "put a circle around it", "where is it", "يعني اي واحد؟", "اي واحد تقصد", "ايش تقصد؟", "حدد لي عليه", "حدده لي", "وريني وين هو", "طيب ممكن تحدد لي عليه بدائرة"] {
+            assert!(asks_which(s), "{s}");
+        }
+        for s in ["which video is the best", "where is the share button", "show me the desktop", "circle the red car", "what is this", "اي فيديو احسن", "وين زر المشاركة", "حدد كل النص", "yes that one"] {
+            assert!(!asks_which(s), "{s}");
+        }
+    }
 
     /// Changes the clipboard of the PC, so it only runs when asked for.
     #[test]

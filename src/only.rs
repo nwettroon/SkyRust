@@ -78,6 +78,22 @@ pub fn gone() -> bool {
     on() && window().is_none()
 }
 
+/// Computes `(only_name, only_gone)` from an already-enumerated list of open programs,
+/// avoiding duplicate `EnumWindows` / `OpenProcess` scans during `/api/status`.
+pub fn status_from(programs: &[(isize, String, String)]) -> (String, bool) {
+    let Some(o) = chosen() else {
+        return (String::new(), false);
+    };
+    let Some(w) = window() else {
+        return (o.name, true);
+    };
+    let name = programs
+        .iter()
+        .find(|p| p.0 == w)
+        .map_or(o.name, |p| p.1.clone());
+    (name, false)
+}
+
 fn belongs(o: &Only, w: HWND) -> bool {
     let (root, top) = unsafe { (GetAncestor(w, GA_ROOT), GetAncestor(w, GA_ROOTOWNER)) };
     if [w, root, top].iter().any(|x| x.0 as isize == o.hwnd) {

@@ -1,7 +1,6 @@
 //! Reads the real names and positions of on-screen elements from Windows UI Automation, so files,
 //! links and buttons are clicked exactly instead of being estimated from a picture.
 
-use crate::screen::screen_size;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BSTR, PWSTR, VARIANT};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -48,12 +47,10 @@ impl UiItem {
         )
     }
 
-    /// Center on the 0..1000 grid used by click actions.
+    /// Center on the 0..1000 grid used by click actions, relative to the active monitor.
     pub fn center_norm(&self) -> (i32, i32) {
-        let (sw, sh) = screen_size();
         let (x, y) = self.center_px();
-        let norm = |v: i32, max: i32| ((v as f64 * 1000.0 / max as f64).round() as i32).clamp(0, 1000);
-        (norm(x, sw), norm(y, sh))
+        crate::screen::px_to_norm(x, y)
     }
 }
 
@@ -63,6 +60,8 @@ pub struct UiWindow {
     pub items: Vec<UiItem>,
     /// Desktop icons hidden behind other windows.
     pub covered: Vec<UiItem>,
+    /// Interactive icon/input controls without accessible text labels (for Set-of-Marks).
+    pub unnamed: Vec<UiItem>,
 }
 
 struct TopWindow {
@@ -172,6 +171,12 @@ fn all_windows() -> Vec<TopWindow> {
     all
 }
 
+/// Every window that can be arranged, from front to back and the minimized ones last: handle, title, program, minimized.
+pub fn open_windows() -> Vec<(isize, String, String, bool)> {
+    let of = |minimized: bool| windows_that_are(minimized).into_iter().filter(|w| !w.is_desktop).map(move |w| (w.hwnd.0 as isize, w.title, exe_name(w.hwnd), minimized));
+    of(false).chain(of(true)).collect()
+}
+
 /// Handle and title of the window in front; `None` for the desktop and for SkyRust itself.
 pub fn front_window() -> Option<(isize, String)> {
     let front = unsafe { GetForegroundWindow() };
@@ -185,10 +190,15 @@ pub fn front_window() -> Option<(isize, String)> {
 pub fn front_fills_screen() -> bool {
     let front = unsafe { GetForegroundWindow() };
     let mut r = windows::Win32::Foundation::RECT::default();
-    let (w, h) = crate::screen::screen_size();
+    let m = crate::screen::monitor_of_window(front).unwrap_or_else(crate::screen::active_monitor_rect);
     let size = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(front, &mut r) };
     // The desktop itself is as large as the screen, and has no title
-    size.is_ok() && r.left == 0 && r.top == 0 && r.right == w && r.bottom == h && front_window().is_some_and(|f| !f.1.is_empty())
+    size.is_ok()
+        && r.left <= m[0]
+        && r.top <= m[1]
+        && r.right >= m[2]
+        && r.bottom >= m[3]
+        && front_window().is_some_and(|f| !f.1.is_empty())
 }
 
 /// The window in front if it belongs to this program: its place on the screen.
@@ -236,9 +246,14 @@ pub fn fills_screen(handle: isize) -> bool {
         let n = GetClassNameW(hwnd, &mut buf).max(0) as usize;
         let class = String::from_utf16_lossy(&buf[..n]);
         let mut r = RECT::default();
-        let (w, h) = screen_size();
-        !matches!(class.as_str(), "Progman" | "WorkerW") && !windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
-            && GetWindowRect(hwnd, &mut r).is_ok() && r.left <= 0 && r.top <= 0 && r.right >= w && r.bottom >= h
+        let m = crate::screen::monitor_of_window(hwnd).unwrap_or_else(crate::screen::active_monitor_rect);
+        !matches!(class.as_str(), "Progman" | "WorkerW")
+            && !windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
+            && GetWindowRect(hwnd, &mut r).is_ok()
+            && r.left <= m[0]
+            && r.top <= m[1]
+            && r.right >= m[2]
+            && r.bottom >= m[3]
     }
 }
 
@@ -258,8 +273,8 @@ fn game_window() -> Option<(String, Option<[i32; 4]>, String)> {
             return None;
         }
     }
-    let (sw, sh) = screen_size();
-    let area = [at.x.max(0), at.y.max(0), (at.x + r.right).min(sw), (at.y + r.bottom).min(sh)];
+    let m = crate::screen::active_monitor_rect();
+    let area = [at.x.max(m[0]), at.y.max(m[1]), (at.x + r.right).min(m[2]), (at.y + r.bottom).min(m[3])];
     let fits = area[2] - area[0] >= 400 && area[3] - area[1] >= 280;
     Some((title, fits.then_some(area), String::new()))
 }
@@ -338,11 +353,8 @@ pub fn front_is_browser() -> bool {
 /// SkyRust's own window. Models hit these by accident; "close X" never needs a click.
 pub fn is_forbidden_click(x: i32, y: i32) -> bool {
     const HTCLOSE: usize = 20;
-    let (sw, sh) = screen_size();
-    let p = POINT {
-        x: (x as i64 * sw as i64 / 1000) as i32,
-        y: (y as i64 * sh as i64 / 1000) as i32,
-    };
+    let (px, py) = crate::screen::norm_to_px(x, y);
+    let p = POINT { x: px, y: py };
     unsafe {
         let root = GetAncestor(WindowFromPoint(p), GA_ROOT);
         let mut buf = [0u16; 256];
@@ -495,7 +507,7 @@ pub fn taskbar() -> Vec<UiItem> {
     let bar = unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) };
     let (Ok(hwnd), Some(uia)) = (bar, connect()) else { return Vec::new() };
     let w = TopWindow { hwnd, title: String::new(), is_shell: false, is_desktop: false };
-    unsafe { read_items(&uia, &w) }.unwrap_or_default()
+    unsafe { read_items(&uia, &w) }.map(|p| p.0).unwrap_or_default()
 }
 
 /// The File Explorer window closest to the front.
@@ -504,6 +516,13 @@ pub fn front_folder() -> Option<(isize, String)> {
         .into_iter()
         .find(|w| w.is_shell && !w.is_desktop)
         .map(|w| (w.hwnd.0 as isize, w.title))
+}
+
+/// What lies at this place of the screen (0 to 1000), if it has a name. Blocking.
+pub fn name_at(x: i32, y: i32) -> Option<String> {
+    let (px, py) = crate::screen::norm_to_px(x, y);
+    let e = unsafe { connect()?.ElementFromPoint(POINT { x: px, y: py }).ok()? };
+    unsafe { e.CurrentName().ok() }.map(|n| n.to_string()).filter(|n| !n.trim().is_empty())
 }
 
 /// The YouTube window closest to the front, when no other browser window is before it.
@@ -515,14 +534,6 @@ pub fn front_youtube() -> Option<isize> {
 /// The browser window closest to the front.
 pub fn front_browser() -> Option<isize> {
     top_windows().into_iter().find(|w| crate::intent::is_browser_title(&w.title)).map(|w| w.hwnd.0 as isize)
-}
-
-/// Makes the window in front fill the screen, or hides it.
-pub fn resize_front(bigger: bool) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE, SW_MINIMIZE};
-    let Some((handle, _)) = front_window() else { return false };
-    let _ = unsafe { ShowWindow(HWND(handle as *mut _), if bigger { SW_MAXIMIZE } else { SW_MINIMIZE }) };
-    true
 }
 
 /// Moves the volume slider of the player on a page with its own keys, reading the slider after each
@@ -586,9 +597,15 @@ pub fn focus_window(handle: isize) -> bool {
     }
     let hwnd = HWND(handle as *mut _);
     unsafe {
-        for _ in 0..6 {
+        for i in 0..8 {
             if GetForegroundWindow() == hwnd {
                 return true;
+            }
+            // Windows lets only the program with the last input bring a window forward: a key that means nothing is one
+            if i > 0 {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP};
+                keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
+                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
             }
             let _ = SetForegroundWindow(hwnd);
             std::thread::sleep(Duration::from_millis(60));
@@ -646,7 +663,10 @@ fn reaches(hwnd: HWND, x: i32, y: i32) -> bool {
     }
 }
 
-unsafe fn read_items(uia: &IUIAutomation, w: &TopWindow) -> windows::core::Result<Vec<UiItem>> {
+unsafe fn read_items(
+    uia: &IUIAutomation,
+    w: &TopWindow,
+) -> windows::core::Result<(Vec<UiItem>, Vec<UiItem>)> {
     let types = [
         UIA_ListItemControlTypeId,
         UIA_HyperlinkControlTypeId,
@@ -671,6 +691,7 @@ unsafe fn read_items(uia: &IUIAutomation, w: &TopWindow) -> windows::core::Resul
     let cache = uia.CreateCacheRequest()?;
     for p in [
         UIA_NamePropertyId,
+        UIA_HelpTextPropertyId,
         UIA_BoundingRectanglePropertyId,
         UIA_ControlTypePropertyId,
         UIA_IsOffscreenPropertyId,
@@ -683,18 +704,34 @@ unsafe fn read_items(uia: &IUIAutomation, w: &TopWindow) -> windows::core::Resul
 
     let mut wr = RECT::default();
     GetWindowRect(w.hwnd, &mut wr)?;
-    let (sw, sh) = screen_size();
-    let (l, t, r, b) = (wr.left.max(0), wr.top.max(0), wr.right.min(sw), wr.bottom.min(sh));
+    let m = crate::screen::monitor_of_window(w.hwnd).unwrap_or_else(crate::screen::active_monitor_rect);
+    let (l, t, r, b) = (wr.left.max(m[0]), wr.top.max(m[1]), wr.right.min(m[2]), wr.bottom.min(m[3]));
 
     let mut out = Vec::new();
+    let mut raw_unnamed = Vec::new();
     for i in 0..found.Length()? {
         let e = found.GetElement(i)?;
         if e.CachedIsOffscreen().map(|v| v.as_bool()).unwrap_or(false) {
             continue;
         }
         // Some pages hide invisible characters inside words: "St\u{200B}\u{200B}aff"
-        let name = e.CachedName().unwrap_or_default().to_string();
-        let name = name.replace(['\u{200B}', '\u{2060}', '\u{FEFF}', '\u{00AD}'], "").replace('\u{A0}', " ");
+        let raw_name = e.CachedName().unwrap_or_default().to_string();
+        let mut name = raw_name
+            .replace(['\u{200B}', '\u{2060}', '\u{FEFF}', '\u{00AD}'], "")
+            .replace('\u{A0}', " ");
+        // Icon-only buttons in Chrome/Edge/Explorer often put their real label in HelpText.
+        if name.trim().is_empty() {
+            let help = e
+                .GetCachedPropertyValue(UIA_HelpTextPropertyId)
+                .ok()
+                .and_then(|v| BSTR::try_from(&v).ok())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let help = help.trim();
+            if !help.is_empty() && help.chars().count() <= 60 {
+                name = help.to_string();
+            }
+        }
         let ct = e.CachedControlType()?;
         let kind = if ct == UIA_HyperlinkControlTypeId {
             ItemKind::Link
@@ -716,12 +753,27 @@ unsafe fn read_items(uia: &IUIAutomation, w: &TopWindow) -> windows::core::Resul
         } else {
             String::new()
         };
-        if name.trim().is_empty() && url.is_empty() {
-            continue;
-        }
         let q = e.CachedBoundingRectangle()?;
         let rect = [q.left.max(l), q.top.max(t), q.right.min(r), q.bottom.min(b)];
-        if rect[2] - rect[0] < 6 || rect[3] - rect[1] < 6 {
+        let (rw, rh) = (rect[2] - rect[0], rect[3] - rect[1]);
+        if rw < 6 || rh < 6 {
+            continue;
+        }
+        if name.trim().is_empty() && url.is_empty() {
+            let actionable = ct == UIA_ButtonControlTypeId
+                || ct == UIA_EditControlTypeId
+                || ct == UIA_ComboBoxControlTypeId
+                || ct == UIA_TabItemControlTypeId
+                || ct == UIA_CheckBoxControlTypeId
+                || ct == UIA_RadioButtonControlTypeId;
+            if actionable && (12..=320).contains(&rw) && (12..=140).contains(&rh) {
+                raw_unnamed.push(UiItem {
+                    name: String::new(),
+                    url: String::new(),
+                    kind,
+                    rect,
+                });
+            }
             continue;
         }
         out.push(UiItem {
@@ -731,7 +783,59 @@ unsafe fn read_items(uia: &IUIAutomation, w: &TopWindow) -> windows::core::Resul
             rect,
         });
     }
-    Ok(out)
+    let unnamed = dedup_unnamed_controls(raw_unnamed, &out, 24);
+    Ok((out, unnamed))
+}
+
+fn dedup_unnamed_controls(raw: Vec<UiItem>, named: &[UiItem], cap: usize) -> Vec<UiItem> {
+    let close = |a: &UiItem, b: &UiItem| {
+        let (ax, ay) = a.center_px();
+        let (bx, by) = b.center_px();
+        (ax - bx).abs() <= 12 && (ay - by).abs() <= 12
+    };
+    let mut kept: Vec<UiItem> = Vec::new();
+    let mut sorted = raw;
+    sorted.sort_by_key(|i| (i.rect[1] / 12, i.rect[0]));
+    for item in sorted {
+        if named.iter().any(|n| close(n, &item)) || kept.iter().any(|k| close(k, &item)) {
+            continue;
+        }
+        kept.push(item);
+        if kept.len() >= cap {
+            break;
+        }
+    }
+    kept
+}
+
+/// The bar of a video in the window in front: where it is, the second it stands at and its length. With `focus` the
+/// keys go to it, away from a text field or the volume. Blocking.
+pub fn video_bar(focus: bool) -> Option<([i32; 4], f64, f64)> {
+    unsafe {
+        let uia = connect()?;
+        let cond = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_SliderControlTypeId.0)).ok()?;
+        let found = uia.ElementFromHandle(GetForegroundWindow()).ok()?.FindAll(TreeScope_Descendants, &cond).ok()?;
+        let mut best: Option<(i32, IUIAutomationElement, [i32; 4], f64, f64)> = None;
+        for i in 0..found.Length().ok()? {
+            let Ok(e) = found.GetElement(i) else { continue };
+            let Ok(r) = e.CurrentBoundingRectangle() else { continue };
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            // Wide and flat; the volume is short
+            if w < 200 || h * 8 > w || best.as_ref().is_some_and(|b| b.0 >= w) {
+                continue;
+            }
+            let Ok(p) = e.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) else { continue };
+            let (Ok(v), Ok(lo), Ok(hi)) = (p.CurrentValue(), p.CurrentMinimum(), p.CurrentMaximum()) else { continue };
+            if hi > lo && lo.abs() < 0.5 {
+                best = Some((w, e, [r.left, r.top, r.right, r.bottom], v, hi));
+            }
+        }
+        let (_, e, rect, now, all) = best?;
+        if focus {
+            let _ = e.SetFocus();
+        }
+        Some((rect, now, all))
+    }
 }
 
 /// How far along the slider at this place is, 0 to 1. Blocking.
@@ -754,14 +858,15 @@ pub fn slider_at(rect: [i32; 4]) -> Option<f32> {
     }
 }
 
-/// Title of the window in front and the part of the screen it covers, in thousandths.
+/// Title of the window in front and the part of the active monitor it covers, in thousandths.
 pub fn front_box() -> Option<(String, [i32; 4])> {
     let (hwnd, title) = front_window()?;
     let mut r = RECT::default();
     unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut r) }.ok()?;
-    let (sw, sh) = screen_size();
-    let n = |v: i32, max: i32| (v * 1000 / max.max(1)).clamp(0, 1000);
-    Some((title, [n(r.left, sw), n(r.top, sh), n(r.right, sw), n(r.bottom, sh)]))
+    let m = crate::screen::active_monitor_rect();
+    let (x0, y0) = crate::screen::px_to_norm_in(r.left, r.top, m);
+    let (x1, y1) = crate::screen::px_to_norm_in(r.right, r.bottom, m);
+    Some((title, [x0, y0, x1, y1]))
 }
 
 pub fn connect() -> Option<IUIAutomation> {
@@ -1126,14 +1231,12 @@ fn pick_file(items: &[UiItem], x: i32, y: i32) -> Option<(UiItem, bool)> {
 /// File, folder or desktop icon a click at this 0..1000 position refers to. The flag is true when
 /// the point is really on it. Blocking: call from a worker thread.
 pub fn file_at(x: i32, y: i32) -> Option<(UiItem, bool)> {
-    let (sw, sh) = screen_size();
-    let px = |n: i32, max: i32| (n as i64 * max as i64 / 1000) as i32;
-    let (x, y) = (px(x, sw), px(y, sh));
+    let (x, y) = crate::screen::norm_to_px(x, y);
     let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
     let w = top_windows()
         .into_iter()
         .find(|w| w.hwnd == root && w.is_shell)?;
-    let items = unsafe { read_items(&connect()?, &w).ok()? };
+    let (items, _) = unsafe { read_items(&connect()?, &w).ok()? };
     pick_file(&items, x, y)
 }
 
@@ -1157,7 +1260,7 @@ fn read_marked(max_windows: usize, browser_wait: Duration) -> Vec<(bool, UiWindo
             .filter(|(i, w)| *i < max_windows || w.is_desktop)
             .map(|(_, w)| w);
         for w in chosen {
-            let mut items = read_items(&uia, w).unwrap_or_default();
+            let (mut items, mut unnamed) = read_items(&uia, w).unwrap_or_default();
             // Browsers build this information only after the first request: give them a moment
             let is_browser = crate::intent::is_browser_title(&w.title);
             while is_browser
@@ -1165,9 +1268,13 @@ fn read_marked(max_windows: usize, browser_wait: Duration) -> Vec<(bool, UiWindo
                 && started.elapsed() < browser_wait
             {
                 std::thread::sleep(Duration::from_millis(150));
-                items = read_items(&uia, w).unwrap_or_default();
+                (items, unnamed) = read_items(&uia, w).unwrap_or_default();
             }
             let (items, mut covered): (Vec<_>, Vec<_>) = items.into_iter().partition(|i| {
+                let (x, y) = i.center_px();
+                reaches(w.hwnd, x, y)
+            });
+            unnamed.retain(|i| {
                 let (x, y) = i.center_px();
                 reaches(w.hwnd, x, y)
             });
@@ -1176,6 +1283,7 @@ fn read_marked(max_windows: usize, browser_wait: Duration) -> Vec<(bool, UiWindo
                 title: w.title.clone(),
                 items,
                 covered,
+                unnamed,
             }));
         }
     }

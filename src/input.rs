@@ -280,6 +280,21 @@ pub fn measure_look(picture: impl Fn() -> Option<Vec<u8>>, stop: &AtomicBool) ->
 
 /// True while a game keeps the mouse for looking around: there is no pointer to click with.
 pub fn mouse_is_captured() -> bool {
+    mouse_captured_now()
+}
+
+/// What was pressed since `watch_presses`, so that a repeated command need not be thought through every time.
+static DONE: std::sync::Mutex<Option<Vec<Action>>> = std::sync::Mutex::new(None);
+
+pub fn watch_presses() {
+    *DONE.lock().unwrap() = Some(Vec::new());
+}
+
+pub fn presses_seen() -> Vec<Action> {
+    DONE.lock().unwrap().take().unwrap_or_default()
+}
+
+fn mouse_captured_now() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO};
     let mut info = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
     // 0 = hidden, 1 = showing, 2 = hidden only because of touch input
@@ -369,6 +384,18 @@ impl Action {
 pub fn norm_to_abs(n: i32) -> i32 {
     let clamped = n.clamp(0, 1000) as i64;
     ((clamped * 65535) / 1000) as i32
+}
+
+/// Maps normalized `(0..=1000, 0..=1000)` coordinates on `mon` into Windows
+/// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` `(0..=65535, 0..=65535)` coordinates
+/// spanning the entire multi-monitor virtual desktop `virt`.
+pub fn norm_to_virtual_abs_in(xn: i32, yn: i32, mon: [i32; 4], virt: [i32; 4]) -> (i32, i32) {
+    let (px, py) = crate::screen::norm_to_px_in(xn, yn, mon);
+    let vw = (virt[2] - virt[0] - 1).max(1) as i64;
+    let vh = (virt[3] - virt[1] - 1).max(1) as i64;
+    let ax = (((px - virt[0]) as i64 * 65535) / vw).clamp(0, 65535) as i32;
+    let ay = (((py - virt[1]) as i64 * 65535) / vh).clamp(0, 65535) as i32;
+    (ax, ay)
 }
 
 /// Maps key names to IBM Set 1 hardware scan codes `(scan_code, is_extended)`
@@ -521,12 +548,8 @@ impl InputController {
             }
             return self.ai_pos_norm;
         }
-        let (sw, sh) = crate::screen::screen_size();
         let (cx, cy) = crate::screen::cursor_pos();
-        (
-            ((cx.clamp(0, sw) as i64 * 1000) / sw.max(1) as i64) as i32,
-            ((cy.clamp(0, sh) as i64 * 1000) / sh.max(1) as i64) as i32,
-        )
+        crate::screen::px_to_norm(cx, cy)
     }
 
     /// Smoothly glides the active cursor (glowing AI second cursor OR real OS mouse)
@@ -648,6 +671,9 @@ impl InputController {
             }
         }
         // Debug builds can be tried out without touching the real mouse and keyboard
+        if let Some(done) = DONE.lock().unwrap().as_mut().filter(|_| !matches!(action, Action::Wait { .. })) {
+            done.push(action.clone());
+        }
         if cfg!(debug_assertions) && std::env::var_os("SKYRUST_DRY_RUN").is_some() {
             return None;
         }
@@ -1016,8 +1042,12 @@ fn interruptible_sleep(total: Duration, stop_flag: &AtomicBool) {
 }
 
 fn send_mouse_abs(x_norm: i32, y_norm: i32, extra_flags: u32) {
-    let ax = norm_to_abs(x_norm);
-    let ay = norm_to_abs(y_norm);
+    let (ax, ay) = norm_to_virtual_abs_in(
+        x_norm,
+        y_norm,
+        crate::screen::active_monitor_rect(),
+        crate::screen::virtual_screen_rect(),
+    );
     let flags = MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0 | MOUSEEVENTF_MOVE.0 | extra_flags;
     send_mouse_flag(flags, ax, ay, 0);
 }
@@ -1170,7 +1200,9 @@ pub fn poll_hotkeys() -> HotkeyState {
 
 pub fn is_mouse_in_failsafe_corner() -> bool {
     let (x, y) = crate::screen::cursor_pos();
-    x <= 5 && y <= 5
+    let mon = crate::screen::active_monitor_rect();
+    ((x - mon[0]).abs() <= 5 && (y - mon[1]).abs() <= 5)
+        || ((0..=5).contains(&x) && (0..=5).contains(&y))
 }
 
 pub fn is_blocked_hotkey(keys: &[String]) -> bool {
@@ -2082,5 +2114,20 @@ mod tests {
         assert_eq!(sd3[0].summary(), "scroll(-4)");
 
         assert!(try_fast_command("scroll down until you see comments").is_none());
+    }
+
+    #[test]
+    fn virtual_desktop_abs_maps_secondary_monitors() {
+        let virt = [-1920, 0, 2560, 1440];
+        let left_mon = [-1920, 0, 0, 1080];
+        let right_mon = [0, 0, 2560, 1440];
+        let (lx, ly) = norm_to_virtual_abs_in(500, 500, left_mon, virt);
+        let (rx, ry) = norm_to_virtual_abs_in(500, 500, right_mon, virt);
+        assert!(lx < rx, "left monitor center ({lx}) must be left of primary center ({rx})");
+        assert!(ly < ry, "1080p center ({ly}) must be above 1440p center ({ry})");
+        // Verify edges map inside [0..=65535]
+        let (l0, t0) = norm_to_virtual_abs_in(0, 0, left_mon, virt);
+        let (r1, b1) = norm_to_virtual_abs_in(1000, 1000, right_mon, virt);
+        assert_eq!((l0, t0, r1, b1), (0, 0, 65535, 65535));
     }
 }

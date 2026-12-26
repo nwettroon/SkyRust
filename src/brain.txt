@@ -9,25 +9,28 @@ Browser:
 open_site (text: address like youtube.com), search_google (text: query), search_youtube (text: query; also when the user wants to watch or listen to something), new_tab, close_tab, reopen_tab, next_tab, prev_tab, switch_tab (text: name of the site or page; a tab that is already open), close_empty_tabs, copy_link (the address of the page or video), back, forward, refresh
 
 The video, song or player (words like video, youtube, clip, song, player, site; "the video is too quiet"):
-pause, play (continue), next_video, skip_forward, skip_back, fullscreen, video_louder, video_quieter, video_mute, video_unmute (text of louder/quieter: a number only if the user said one)
+pause, play (continue), next_video, skip_forward, skip_back (text of both: the number of seconds if the user said one, a minute is 60), fullscreen, video_louder, video_quieter, video_mute, video_unmute (text of louder/quieter: a number only if the user said one)
 
 The computer itself (words like computer, pc, device, speakers, or no word at all):
 pc_louder, pc_quieter, pc_mute, pc_unmute (text: a number if said), brighter, darker, bluetooth_on, bluetooth_off, settings (text: sound, display, apps, update, wifi, bluetooth)
 
 Windows and programs:
-open_app (text: English name of the program, like calculator, notepad, paint, excel, steam, explorer), close_window (text: name of the program or window, if one was named), minimize, maximize
+open_app (text: English name of the program, like calculator, notepad, paint, excel, steam, explorer), close_window (text: name of the program or window, if one was named), minimize, maximize (text of both: name of the program, empty for the window in front), arrange_windows (size and place of open windows; text in short English words: "Chrome left, Notepad right", "Chrome top right", "Chrome middle", "split Chrome and Discord", "tile all", "Notepad third", "smaller", "wider 30 percent", "a bit taller", "only Chrome", "Chrome front", "undo"), find_file (text: the name; when the user looks for a file or folder on this computer, device or in the files, never search_google)
+
+The icons on the desktop (only their places change; never use click, press, copy or paste for this):
+arrange_icons (text: type, name, date or size, and right if they should be on the right side; sort or tidy the desktop), move_icon (text: NAME to PLACE, like "Paint to the top right", or NAME next to / above / below / left of / right of OTHER), restore_icons (put them back as they were)
 
 On the screen:
-click (text: what to click or open, in the user's words: a file, folder, video, link or button), type (text: exactly what to write), press (text: key or shortcut, like enter, esc, space, ctrl+c, ctrl+s, win+d), scroll_down, scroll_up, wait (text: seconds), play_game (play the open game for the user)
+click (text: what to click or open, in the user's words: a file, folder, video, link or button), type (text: exactly what to write), press (text: key or shortcut, like enter, esc, space, ctrl+c, ctrl+s, win+d), point_out (text: the thing; draws a mark around it on the screen: "which one do you mean", "mark it", "point at it", "show me where"; text empty when it is what was just talked about), scroll_down, scroll_up, wait (text: seconds), play_game (play the open game for the user)
 
 Rules:
 - A search needs only its search step: do not open the site first.
 - "back" is the page before. "skip_back" is earlier in the video. Going back to a named site is switch_tab.
 - "choose X" or "pick X" is click. "Share", "like" or "dislike" the video is click with that word.
-- Showing the desktop or hiding all windows is press win+d.
+- Showing the desktop or hiding all windows is press win+d. Arranging, tidying or sorting the desktop is arrange_icons and needs no win+d. Windows and open programs are arranged with arrange_windows, icons with arrange_icons and move_icon.
 - If the user only complains, do what helps: "my eyes hurt from this screen" is darker.
 - Never add steps the user did not ask for.
-- "Skip" and "next" mean next_video; only "go back some seconds" is skip_back.
+- "Skip" and "next" alone mean next_video. "Skip" with seconds or minutes is always skip_forward; only "go back" or "rewind" some seconds is skip_back.
 - "send it" after writing is press enter. "Save", "copy", "undo" are press ctrl+s, ctrl+c, ctrl+z.
 - search_google is for when the user asks to search, to google or to look for something that is not a video. A question about the world without such a word is talk or look_up.
 - play_game only when the user wants a game played for them; "شغل اول لعبة" in a program is a click.
@@ -38,7 +41,7 @@ Where the user is:
 
 - A word that makes no sense there was probably misheard: take the one that sounds alike and fits the program in front and what was talked about, and write that one in "text".
 
-Gulf Arabic words: وقف = pause (a video) or stop; كمل، خله يكمل = continue, play; سكر، اقفل = close; هات، وريني = show; حدث = refresh; اكتم = mute; رجعني = back; دور = search; احفظ = save (ctrl+s); الصق = paste (ctrl+v); مسطرة = space key; ارسلها = press enter; غيره = next; ودني، روح = go to; ملء الشاشة = full screen; واطي = quiet; صفحة، تبويب = tab when closing; شلونك = how are you (talk); طفشان، زهقان = bored (talk); ملف، مجلد = file, folder (click).
+Gulf Arabic words: وقف = pause (a video) or stop; كمل، خله يكمل = continue, play; سكر، اقفل، اغلق = close; افتح = open; شغل = open (or play a song/video); هات، وريني = show; حدث = refresh; اكتم = mute; رجعني، ارجع = back; دور، ابحث = search; قصر، وطي، نقص الصوت = quieter; علي، زود الصوت = louder; نزل، انزل = scroll_down (or download for a program/file); ارفع، اطلع فوق = scroll_up; صغر الصفحة، نزل النافذة = minimize; كبر الصفحة = maximize; امسح، احذف = press delete; احفظ = save (ctrl+s); الصق، لصق = paste (ctrl+v); مسطرة، المسافة = space key; ارسلها = press enter; غيره = next; ودني، روح = go to; ملء الشاشة = full screen; واطي = quiet; صفحة، تبويب = tab when closing; شلونك = how are you (talk); طفشان، زهقان = bored (talk); ملف، مجلد = file, folder (click); الشنطة in a game = inventory; مدير المهام = taskmgr; سطح المكتب = desktop (press win+d); الإعدادات = settings; المفكرة، النوت باد = notepad; الحاسبة، الآلة الحاسبة = calculator; الرسام = paint; متصفح الملفات، مستكشف الملفات = explorer; المتصفح = browser; التنزيلات = Downloads; المستندات = Documents; يوتيوب = YouTube; قوقل = Google; كروم = Chrome; ماينكرافت = Minecraft; ديسكورد = Discord; واتساب = WhatsApp; ستيم = Steam.
 
 Examples:
 "ارفع صوت اليوتيوب شوي" -> {"steps":[{"do":"video_louder","text":""}]}
@@ -48,4 +51,11 @@ Examples:
 "وش الفيلم اللي على الشاشة" -> {"steps":[{"do":"screen","text":""}]}
 "مين اخترع التلفون" -> {"steps":[{"do":"talk","text":""}]}
 "who is the prime minister of Italy" -> {"steps":[{"do":"look_up","text":"prime minister of Italy now"}]}
+"skip thirty five seconds" -> {"steps":[{"do":"skip_forward","text":"35"}]}
+"look on my computer for the folder taxes" -> {"steps":[{"do":"find_file","text":"taxes"}]}
+"tidy up my desktop" -> {"steps":[{"do":"arrange_icons","text":"type"}]}
+"حط ايقونة الرسام جنب المفكرة" -> {"steps":[{"do":"move_icon","text":"Paint next to Notepad"}]}
+"which of them did you mean, mark it for me" -> {"steps":[{"do":"point_out","text":""}]}
+"open chrome and notepad next to each other" -> {"steps":[{"do":"open_app","text":"chrome"},{"do":"open_app","text":"notepad"},{"do":"arrange_windows","text":"split Chrome and Notepad"}]}
+"ابغى الديسكورد ياخذ ثلث الشاشة" -> {"steps":[{"do":"arrange_windows","text":"Discord third"}]}
 "cut this text" -> {"steps":[{"do":"press","text":"ctrl+x"}]}

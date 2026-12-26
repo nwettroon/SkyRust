@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn the_search_box_of_the_page() {
         let field = |name: &str, y: i32| UiItem { name: name.into(), url: String::new(), kind: ItemKind::Field, rect: [100, y, 500, y + 30] };
-        let w = |title: &str, items| [UiWindow { title: title.into(), items, covered: Vec::new() }];
+        let w = |title: &str, items| [UiWindow { title: title.into(), items, covered: Vec::new(), unnamed: Vec::new() }];
         let find = |n: &str, w: &[UiWindow]| find_field(&[n.to_string()], w).map(|i| i.name.clone());
         let page = w("Shop - Google Chrome", vec![field("Address and search bar", 50), field("Search products", 140)]);
         assert_eq!(find("search", &page).as_deref(), Some("Search products"));
@@ -804,6 +804,7 @@ mod tests {
             title: title.into(),
             items,
             covered: Vec::new(),
+            unnamed: Vec::new(),
         }
     }
     fn label(goal: &str, windows: &[UiWindow]) -> String {

@@ -2,7 +2,6 @@
 //! was learned about each game by playing it.
 
 use crate::input::Action;
-use crate::screen::screen_size;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -63,22 +62,27 @@ pub fn is_cut(frame: Rect, seen: Rect, page: Rect) -> bool {
     shown == seen && frame[3] - frame[1] <= page[3] - page[1] && (frame[3] - frame[1]) - (seen[3] - seen[1]) > 20
 }
 
-/// A position in the picture of the game, moved to the whole screen (both 0..1000).
+/// A position in the picture of the game, moved to the whole active monitor (both 0..1000).
 pub fn to_screen(act: &Action) -> Action {
     match view() {
-        Some(v) => moved(act, v, screen_size()),
+        Some(v) => moved_in(act, v, crate::screen::active_monitor_rect()),
         None => act.clone(),
     }
 }
 
+#[cfg(test)]
 fn moved(act: &Action, v: Rect, (sw, sh): (i32, i32)) -> Action {
-    let one = |p: i32, from: i32, to: i32, all: i32| {
+    moved_in(act, v, [0, 0, sw, sh])
+}
+
+fn moved_in(act: &Action, v: Rect, mon: Rect) -> Action {
+    let one = |p: i32, from: i32, to: i32, m0: i32, m1: i32| {
         // Stay a little inside, the edge already belongs to the page
         let px = from as f64 + (to - from) as f64 * p.clamp(4, 996) as f64 / 1000.0;
-        (px * 1000.0 / all as f64).round() as i32
+        ((px - m0 as f64) * 1000.0 / (m1 - m0).max(1) as f64).round() as i32
     };
-    let x = |p: &i32| one(*p, v[0], v[2], sw);
-    let y = |p: &i32| one(*p, v[1], v[3], sh);
+    let x = |p: &i32| one(*p, v[0], v[2], mon[0], mon[2]);
+    let y = |p: &i32| one(*p, v[1], v[3], mon[1], mon[3]);
     match act {
         Action::Click { x: a, y: b } => Action::Click { x: x(a), y: y(b) },
         Action::DoubleClick { x: a, y: b } => Action::DoubleClick { x: x(a), y: y(b) },
@@ -242,6 +246,11 @@ mod tests {
         let c = moved(&Action::Click { x: 500, y: 500 }, v, (2560, 1440));
         assert!(matches!(c, Action::Click { x: 562, y: 273 }), "{c:?}");
         assert!(matches!(moved(&Action::KeyPress { key: "up".into() }, v, (2560, 1440)), Action::KeyPress { .. }));
+        // Same game window shifted onto a left-side negative-X monitor [-1920, 0, 0, 1080]
+        let m2 = [-1920, 0, 0, 1080];
+        let v2 = [-1420, 270, -500, 810];
+        let c2 = moved_in(&Action::Click { x: 500, y: 500 }, v2, m2);
+        assert!(matches!(c2, Action::Click { x: 500, y: 500 }), "{c2:?}");
     }
 
     #[test]

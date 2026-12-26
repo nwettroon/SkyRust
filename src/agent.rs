@@ -278,7 +278,35 @@ pub struct AppState {
     talk: std::sync::Mutex<VecDeque<(Instant, String, String)>>,
     /// Task that is carrying out a lesson, so a lesson never starts itself.
     lesson_gen: std::sync::atomic::AtomicU64,
+    /// Generation counter incremented whenever models/voices/only-filter change.
+    status_cache_gen: std::sync::atomic::AtomicU64,
+    /// Cached open-programs + `only` window status (avoids EnumWindows/OpenProcess every 400ms).
+    programs_cache: std::sync::Mutex<Option<(Instant, u64, String, bool, Vec<(isize, String)>)>>,
+    /// Cached disk-based voice/omni model presence checks (avoids manifest/stat reads every 400ms).
+    disk_cache: std::sync::Mutex<Option<(Instant, u64, DiskModelsSnapshot)>>,
 }
+
+#[derive(Debug, Clone)]
+struct DiskModelsSnapshot {
+    nemotron_ready: bool,
+    cohere_ready: bool,
+    supertonic_ready: bool,
+    llama_installed: bool,
+    llama_models: Vec<LlamaModelOption>,
+}
+
+static SHARED_STATE: std::sync::OnceLock<std::sync::Weak<AppState>> = std::sync::OnceLock::new();
+
+pub fn register_shared_state(state: &Arc<AppState>) {
+    let _ = SHARED_STATE.set(Arc::downgrade(state));
+}
+
+pub fn shared_state() -> Option<Arc<AppState>> {
+    SHARED_STATE.get().and_then(std::sync::Weak::upgrade)
+}
+
+const PROGRAMS_CACHE_TTL: Duration = Duration::from_millis(2500);
+const DISK_CACHE_TTL: Duration = Duration::from_millis(5000);
 
 /// Things one of which the user means, pointed out one at a time.
 #[derive(Clone)]
@@ -477,6 +505,9 @@ impl AppState {
             last_goal: std::sync::Mutex::new((0, String::new())),
             talk: std::sync::Mutex::new(VecDeque::new()),
             lesson_gen: std::sync::atomic::AtomicU64::new(0),
+            status_cache_gen: std::sync::atomic::AtomicU64::new(1),
+            programs_cache: std::sync::Mutex::new(None),
+            disk_cache: std::sync::Mutex::new(None),
             voice_join: std::sync::Mutex::new(VoiceJoin::default()),
         })
     }
@@ -913,8 +944,64 @@ impl AppState {
         self.follow_voice().await;
     }
 
+    pub fn invalidate_status_cache(&self) {
+        self.status_cache_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn cached_programs_status(&self) -> (String, bool, Vec<(isize, String)>) {
+        let gen = self.status_cache_gen.load(Ordering::Relaxed);
+        {
+            let guard = self.programs_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, cgen, ref only, gone, ref list)) = *guard {
+                if cgen == gen && at.elapsed() < PROGRAMS_CACHE_TTL {
+                    return (only.clone(), gone, list.clone());
+                }
+            }
+        }
+        let all = crate::uia::programs();
+        let (only_name, only_gone) = crate::only::status_from(&all);
+        let only_short = if only_name.is_empty() {
+            String::new()
+        } else {
+            short_title(&only_name)
+        };
+        let list = named_once(all);
+        *self.programs_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+            Instant::now(),
+            gen,
+            only_short.clone(),
+            only_gone,
+            list.clone(),
+        ));
+        (only_short, only_gone, list)
+    }
+
+    fn cached_disk_status(&self) -> DiskModelsSnapshot {
+        let gen = self.status_cache_gen.load(Ordering::Relaxed);
+        {
+            let guard = self.disk_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, cgen, ref snap)) = *guard {
+                if cgen == gen && at.elapsed() < DISK_CACHE_TTL {
+                    return snap.clone();
+                }
+            }
+        }
+        let llama_models = list_llama_omni_models();
+        let snap = DiskModelsSnapshot {
+            nemotron_ready: crate::nemotron::installed(),
+            cohere_ready: crate::cohere::installed(),
+            supertonic_ready: crate::supertonic::installed(),
+            llama_installed: !llama_models.is_empty(),
+            llama_models,
+        };
+        *self.disk_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), gen, snap.clone()));
+        snap
+    }
+
     /// Supertonic runs only while it is chosen. A live model speaks itself, so it does not start with one.
     pub async fn follow_voice(&self) {
+        self.invalidate_status_cache();
         let on = crate::prefs::Prefs::load().supertonic.unwrap_or(false) && crate::supertonic::installed();
         crate::supertonic::choose(on);
         if !on {
@@ -929,6 +1016,7 @@ impl AppState {
 
     /// Nemotron runs only while it is chosen and English is spoken: it takes 700 MB of memory.
     pub async fn follow_ears(&self) {
+        self.invalidate_status_cache();
         if self.cohere.load(Ordering::Relaxed) {
             let _ = tokio::task::spawn_blocking(crate::nemotron::stop).await;
             match tokio::task::spawn_blocking(crate::cohere::start).await.unwrap_or_else(|e| Err(e.into())) {
@@ -1452,6 +1540,9 @@ impl AppState {
             error,
             ..Default::default()
         };
+        if !active {
+            self.invalidate_status_cache();
+        }
     }
 
     pub async fn refresh_health(&self) {
@@ -1481,6 +1572,7 @@ impl AppState {
         guard.piper_ok = piper_ok;
         guard.llama_ok = llama_ok;
         drop(guard);
+        self.invalidate_status_cache();
         if aside {
             let text = format!("⚠️ الموديل على المعالج مو على {}، عشان كذا بطيء. اضغط «شغّله على الكرت» في صفحة الأوامر.", crate::card::unused());
             self.push_log("warn", text).await;
@@ -1561,6 +1653,9 @@ impl AppState {
     }
 
     pub async fn status(&self) -> StatusSnapshot {
+        // Compute cached Win32 / disk snapshots BEFORE acquiring async locks.
+        let (only, only_gone, programs) = self.cached_programs_status();
+        let disk = self.cached_disk_status();
         let memories = self.memory.read().await.items();
         let guard = self.inner.read().await;
         let (desktop_size, game_size) = self.picture_sizes((guard.desktop_res, guard.game_res));
@@ -1597,17 +1692,17 @@ impl AppState {
             translate: self.translate.load(Ordering::Relaxed),
             direct_voice: self.direct_voice.load(Ordering::Relaxed),
             eyes: self.eyes.load(Ordering::Relaxed),
-            only: crate::only::name().map(|n| short_title(&n)).unwrap_or_default(),
-            only_gone: crate::only::gone(),
-            programs: named_once(crate::uia::programs()),
+            only,
+            only_gone,
+            programs,
             rest_look: self.rest_look.load(Ordering::Relaxed),
             early: guard.available_models.iter().map(|m| early_mark(m)).collect(),
             nemotron: self.nemotron.load(Ordering::Relaxed),
-            nemotron_ready: crate::nemotron::installed(),
+            nemotron_ready: disk.nemotron_ready,
             cohere: self.cohere.load(Ordering::Relaxed),
-            cohere_ready: crate::cohere::installed(),
+            cohere_ready: disk.cohere_ready,
             supertonic: crate::supertonic::chosen(),
-            supertonic_ready: crate::supertonic::installed(),
+            supertonic_ready: disk.supertonic_ready,
             desktop_percent: self.desktop_percent.load(Ordering::Relaxed),
             game_percent: self.game_percent.load(Ordering::Relaxed),
             hear_language: self.hear_language().into(),
@@ -1622,12 +1717,12 @@ impl AppState {
             ollama_ok: guard.ollama_ok,
             whisper_ok: guard.whisper_ok,
             piper_ok: guard.piper_ok,
-            llama_installed: is_llama_omni_installed(),
+            llama_installed: disk.llama_installed,
             llama_ok: guard.llama_ok,
             llama_mode: self.llama_mode_flag.load(Ordering::Relaxed),
             llama_tts_supported: active_llama_tts_supported(&guard.llama_model),
             llama_model: guard.llama_model.clone(),
-            llama_models: list_llama_omni_models(),
+            llama_models: disk.llama_models,
             llama_voice: guard.llama_voice.clone(),
             download: guard.download.clone().measured(),
             active_goal: guard.active_goal.clone(),
@@ -1764,6 +1859,18 @@ impl AppState {
             return;
         }
         let pick = self.pending_pick.lock().unwrap().take().filter(|p| p.asked.elapsed() < PICK_WAIT);
+        // "Which one?" while the numbers are up is no answer: it was read as number one
+        let shown = pick.is_some() && crate::page::asks_which(&clean_goal);
+        if let Some(pick) = pick.clone().filter(|_| shown) {
+            tokio::spawn(async move {
+                *CURRENT.lock().unwrap() = current;
+                ask_pick(&state, state.language().await, pick).await;
+                if state.task_gen.load(Ordering::SeqCst) == my_gen {
+                    state.running_flag.store(false, Ordering::SeqCst);
+                }
+            });
+            return;
+        }
         let reply = pick.as_ref().and_then(|p| p.reply(&clean_goal));
         if let (Some(pick), Some(reply)) = (pick, reply) {
             tokio::spawn(async move {
@@ -1989,6 +2096,64 @@ mod picture_tests {
         assert_eq!((of(50, (2560, 1440)), of(50, (1920, 1080)), of(30, (2560, 1440))), ((1280, 720), (960, 540), (768, 432)));
         assert_eq!((of(0, (2560, 1440)), of(0, (1366, 768)), of(100, (1920, 1080))), ((1600, 900), (1366, 768), (1920, 1080)));
     }
+
+    #[test]
+    fn frames_from_the_model() {
+        let v = serde_json::json!({ "things": [
+            { "label": "cat", "bbox_2d": [100, 100, 300, 500] }, { "label": "cat", "bbox_2d": [105, 100, 300, 500] }, { "label": "all", "bbox_2d": [0, 0, 1000, 1000] },
+            { "label": "dog", "bbox_2d": [500, 500, 700, 900] }, { "label": "nothing", "bbox_2d": [5, 5, 5, 5] }
+        ] });
+        let b = super::boxes_in(&v, [0, 0, 2000, 1000]);
+        assert_eq!(b.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["cat", "dog"]);
+        assert!((b[1].1[0] - 1000).abs() < 4 && (b[1].1[3] - 900).abs() < 4);
+        assert_eq!(super::overlap([0, 0, 10, 10], [20, 0, 30, 10]), 0.0);
+    }
+
+    #[test]
+    fn the_page_is_closed_and_not_the_browser() {
+        let of = |n: &str, t: &str| super::names_page(&[n.to_string()], t, "chrome");
+        assert!(of("youtube", "Lofi - YouTube - Google Chrome"));
+        assert!(!of("chrome", "Lofi - YouTube - Google Chrome"));
+        assert!(!of("browser", "Lofi - YouTube - Google Chrome"));
+    }
+
+    #[test]
+    fn a_number_that_was_said_is_kept() {
+        let of = |goal: &str, what: &[&str]| {
+            let acts: Vec<_> = what.iter().map(|w| crate::brain::Act { what: w.to_string(), text: String::new() }).collect();
+            (0..acts.len()).map(|i| super::rounds_said(goal, &acts, i)).collect::<Vec<_>>()
+        };
+        assert_eq!(of("go to the next tab three times", &["next_tab"]), [3]);
+        assert_eq!(of("close three tabs please", &["close_tab"]), [3]);
+        assert_eq!(of("press enter 4 times", &["press"]), [4]);
+        assert_eq!(of("make it louder twice", &["pc_louder"]), [2]);
+        assert_eq!(of("press enter 2 times", &["press", "press"]), [1, 1]);
+        assert_eq!(of("go to the next tab", &["next_tab"]), [1]);
+        let n = super::repeated(&[super::Action::Scroll { x: None, y: None, delta: -5 }], 3).unwrap();
+        assert_eq!(n.len(), 5);
+        assert!(super::repeated(&[super::Action::Click { x: 1, y: 1 }], 3).is_none());
+        assert!(super::wait_after("scroll down") < super::Duration::from_secs(1));
+        assert_eq!((super::bare_open("open any disk please").as_deref(), super::bare_open("open it and play")), (Some("any disk"), None));
+        assert_eq!(super::name_in("Open the app that called Any Disk").as_deref(), Some("Any Disk"));
+    }
+
+    #[test]
+    fn direct_arabic_commands_bypass_translation() {
+        for cmd in ["افتح تبويب جديد", "ارفع الصوت", "افتح مجلد التنزيلات", "سكر المتصفح", "اكتم الصوت"] {
+            assert!(super::is_direct_arabic_command(cmd), "expected direct Arabic fast-path for {cmd}");
+        }
+        // What is on the screen may be written in English: such a name has to be translated
+        assert!(!super::is_direct_arabic_command("اضغط على الاعدادات"));
+    }
+
+    #[test]
+    fn status_cache_invalidates_immediately() {
+        let state = super::AppState::new(crate::config::Config::default());
+        let g1 = state.status_cache_gen.load(std::sync::atomic::Ordering::Relaxed);
+        state.invalidate_status_cache();
+        let g2 = state.status_cache_gen.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(g2 > g1);
+    }
 }
 
 /// The thing on the taskbar a click is meant for.
@@ -2014,9 +2179,11 @@ fn opens_something(goal: &str) -> bool {
 /// Closes a window with its own pointer going to the X, so that the user sees who does it. Blocking.
 fn close_visibly(state: &AppState, handle: isize, speed: CursorSpeed) -> bool {
     let at = crate::uia::close_button(handle).filter(|_| state.ai_cursor.is_enabled() && focus_window(handle));
-    let (sw, sh) = crate::screen::screen_size();
-    if let Some((x, y)) = at.filter(|p| p.0 >= 0 && p.1 >= 0 && p.0 < sw && p.1 < sh) {
-        let to = Action::Move { x: x * 1000 / sw.max(1), y: y * 1000 / sh.max(1) };
+    let mon = crate::screen::monitor_of_window(windows::Win32::Foundation::HWND(handle as *mut _))
+        .unwrap_or_else(crate::screen::active_monitor_rect);
+    if let Some((x, y)) = at.filter(|p| p.0 >= mon[0] && p.1 >= mon[1] && p.0 < mon[2] && p.1 < mon[3]) {
+        let (nx, ny) = crate::screen::px_to_norm_in(x, y, mon);
+        let to = Action::Move { x: nx, y: ny };
         let profile = MotionProfile { is_game: false, urgency: Urgency::Normal, speed, is_precision: false };
         state.hand().execute(&to, profile, &state.stop_flag);
         if state.stop_flag.load(Ordering::Relaxed) {
@@ -2025,6 +2192,12 @@ fn close_visibly(state: &AppState, handle: isize, speed: CursorSpeed) -> bool {
         state.ai_cursor.flash_click();
     }
     close_window(handle)
+}
+
+/// Whether a page in the browser is meant and not the browser itself, whose name ends the title.
+fn names_page(names: &[String], title: &str, exe: &str) -> bool {
+    let browser = title.rsplit(['-', '—']).next().unwrap_or("");
+    !crate::intent::names_window(names, browser, exe) && !names.iter().any(|n| matches!(n.as_str(), "browser" | "المتصفح" | "متصفح"))
 }
 
 /// "Close X", "close it", "close them". It only says closed when the window is really gone.
@@ -2082,7 +2255,9 @@ async fn close_asked(state: &Arc<AppState>, my_gen: u64, lang: Language, req: cr
             return false;
         }
         let name: String = title.chars().filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}')).take(50).collect();
-        let one_tab = crate::intent::is_browser_title(&title) && !req.window && req.names.is_empty() && !req.many;
+        // "Close YouTube" is the page and not the browser it is open in, with everything else in there
+        let page = req.names.is_empty() || names_page(&req.names, &title, &crate::uia::program_of(handle));
+        let one_tab = crate::intent::is_browser_title(&title) && !req.window && !req.many && !req.all && page;
         // "All of them" is the whole window with its tabs
         let file = req.file && !req.all;
         let tabs = req.all && req.folder;
@@ -2109,7 +2284,7 @@ async fn close_asked(state: &Arc<AppState>, my_gen: u64, lang: Language, req: cr
         let (ok, inside) = done.await.unwrap_or((false, false));
         state.push_log("step", format!("⚡ إغلاق {}: {name} (closed={ok})", if inside { "التبويب" } else { "النافذة" })).await;
         if ok {
-            closed.push(name);
+            closed.push(if inside { format!("{} ({})", name.rsplit_once(" - ").map_or(name.as_str(), |n| n.0), if lang == Language::Ar { "التبويب فقط" } else { "only the tab" }) } else { name });
         } else {
             left.push((handle, name));
         }
@@ -3141,7 +3316,13 @@ fn answer_question<'a>(
     my_gen: u64,
     question: &'a str,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-    Box::pin(run_single_task(state, my_gen, AgentMode::Ask, question, None, TaskCtx::default()))
+    Box::pin(async move {
+        let ok = run_single_task(state, my_gen, AgentMode::Ask, question, None, TaskCtx::default()).await;
+        if ok {
+            note_looked(state, question).await;
+        }
+        ok
+    })
 }
 
 /// The last click was wrong: goes back, forgets it and shows everything that could be meant.
@@ -3367,66 +3548,22 @@ async fn run_where(
     if is_cancelled(state, my_gen) {
         return false;
     }
-    // Only the eyes are left: ask the model where it would click, but do not click
-    let (w, h, q) = state.capture_params(AgentMode::Desktop).await;
-    let Ok(Ok(frame)) = tokio::task::spawn_blocking(move || capture_jpeg_with_grid(w, h, q, false, false)).await else {
+    // Only the eyes are left. The place where the model would have clicked was one point for one thing
+    let tongue = if lang == Language::Ar { " Write the labels in Arabic." } else { "" };
+    let found = frames_of(state, my_gen, &format!("The user wants to be shown on it: \"{what:.200}\".{tongue}")).await;
+    if is_cancelled(state, my_gen) {
         return false;
-    };
-    let goal = format!("click {what}");
-    let (model, kv) = {
-        let g = state.inner.read().await;
-        (g.model.clone(), state.ctx_beside_live(g.kv_cache_tokens))
-    };
-    let eyes = live_eyes(state).await;
-    let (model, kv) = eyes.clone().map_or((model, kv), |e| (e, EYES_CTX));
-    let live = state.live_acts() && eyes.is_none();
-    let images = [frame.base64.clone()];
-    let ask = async {
-        if live {
-            let r = state.llama_omni.step_stream(
-                AgentMode::Desktop, lang, &goal, "", &[], &images, None, (500, 500), kv > 0, &state.stop_flag, None, (w, h),
-            );
-            r.await.map(|r| r.0)
-        } else {
-            let r = state.ollama.step(
-                &model, AgentMode::Desktop, lang, &goal, "", None, &[], &images, (500, 500), None, (w, h), kv,
-            );
-            r.await.map(|r| r.0)
-        }
-    };
-    let point = tokio::select! {
-        r = ask => r.ok().and_then(|r| r.actions.iter().find_map(|a| a.last_click_norm())),
-        _ = wait_cancelled(state, my_gen) => return false,
-    };
-    let Some((x, y)) = point else {
-        answer(state, lang, format!("ما لقيت «{what}» على الشاشة."), format!("I can't find \"{what}\" on the screen.")).await;
-        return true;
-    };
-    let (sw, sh) = crate::screen::screen_size();
-    let (px, py) = (x * sw / 1000, y * sh / 1000);
-    let around = move |r: i32| [px - r, py - r, px + r, py + r];
-    let check = format!("Does this picture show: {what}? Answer with one word, yes or no.");
-    let part = tokio::task::spawn_blocking(move || crate::screen::capture_parts(&[around(110)], 448)).await;
-    let sure = match part {
-        Ok(Ok(p)) if live => state.llama_omni.yes_chance(&check, &p[0]).await.unwrap_or(0.0),
-        Ok(Ok(p)) => state.ollama.yes_chance(&model, &check, &p[0], kv.clamp(2048, 16384)).await.unwrap_or(0.0),
-        _ => 0.0,
-    };
-    state.push_log("info", format!("👁️ «{what}» عند ({x},{y}) بنسبة تأكد {:.0}%", sure * 100.0)).await;
-    if sure < 0.2 {
-        answer(state, lang, format!("ما لقيت «{what}» على الشاشة."), format!("I can't find \"{what}\" on the screen.")).await;
-        return true;
     }
-    crate::mark::show(shape.unwrap_or(Shape::Circle), around(52), STAY_MS);
-    let (ar, en) = if sure >= 0.8 {
-        (format!("هنا «{what}»."), format!("Here is \"{what}\"."))
-    } else {
-        (format!("مو متأكد، بس أتوقع «{what}» هنا."), format!("I'm not sure, but I think \"{what}\" is here."))
-    };
-    answer(state, lang, ar, en).await;
+    match (found.as_slice(), shape) {
+        ([], _) => answer(state, lang, format!("ما لقيت «{what}» على الشاشة."), format!("I can't find \"{what}\" on the screen.")).await,
+        ([(_, rect, _)], Some(shape)) => {
+            crate::mark::show(shape, *rect, STAY_MS);
+            answer(state, lang, format!("هنا «{what}»."), format!("Here is \"{what}\".")).await;
+        }
+        _ => return show_found(state, lang, found).await,
+    }
     true
 }
-
 enum Seen {    Video(crate::uia::UiItem),
     /// Several could be meant, the likeliest first.
     Unsure(Vec<crate::uia::UiItem>),
@@ -3700,18 +3837,52 @@ fn better_untranslated(model: &str) -> bool {
     model.to_lowercase().contains("qwen3-vl:2b")
 }
 
+/// True when a deterministic zero-LLM Rust parser handles this Arabic command directly,
+/// allowing us to skip the separate Ollama translation round-trip completely (0ms).
+fn is_direct_arabic_command(said: &str) -> bool {
+    let g = crate::intent::strip_opening(said);
+    let clicks = plan(g).iter().any(|s| fast_command(&s.text, "").is_none() && close_request(&s.text).is_none() && crate::system::parse(&s.text).is_none() && parse_target(&s.text).is_some());
+    is_exact(g) && !clicks
+        || crate::seek::parse(g).is_some()
+        || crate::locate::parse(g).is_some()
+        || crate::page::asks_which(g)
+        || crate::tile::parse(g).is_some_and(|o| o.1 || crate::tile::lately(&o.0) || crate::tile::all_open(&o.0))
+        || matches!(crate::desk::parse(g), Some(crate::desk::Order::Arrange { .. } | crate::desk::Order::Undo))
+        || crate::files::folder_to_open(g).is_some()
+        || crate::files::parse(g).is_some()
+        || crate::files::parse_paste(g).is_some()
+        || crate::scroll::parse(g).is_some()
+        || crate::intent::parse_line(g).is_some()
+        || crate::intent::parse_where(g).is_some()
+        || crate::tabs::parse(g).is_some()
+        || crate::page::copies_link(g)
+        || crate::page::button(g).is_some()
+        || crate::page::song(g).is_some()
+        || crate::mend::game_only(g).is_some()
+        || crate::mend::asks_learned(g)
+        || crate::mend::numbers_on(g)
+        || crate::mend::tries_again(g)
+}
+
 /// What was said in Arabic, in English. `None`: nothing to translate, or it did not work and the words stay as they are.
 async fn in_english(state: &Arc<AppState>, said: &str) -> Option<String> {
     // The live model on its own is the only one on the card, and too weak at this
     if !state.translate.load(Ordering::Relaxed) || state.llama_mode_flag.load(Ordering::Relaxed) || crate::ollama::script_of(said) != Some(Language::Ar) {
         return None;
     }
-    if translated_by(state).await.is_none() {
+    // Zero-LLM fast path for deterministic Arabic commands.
+    if is_direct_arabic_command(said) {
         return None;
     }
     // "When I say jump, press space": what will be said stays as it is, only what to do is translated
     if let Some((on, how)) = crate::learn::parse_lesson(said, "") {
+        if translated_by(state).await.is_none() {
+            return None;
+        }
         return Some(format!("when I say {on}, {}", to_english(state, &how).await?));
+    }
+    if translated_by(state).await.is_none() {
+        return None;
     }
     to_english(state, said).await
 }
@@ -4611,6 +4782,10 @@ async fn run_goal(state: &Arc<AppState>, my_gen: u64, mode: AgentMode, goal: &st
     }
     let whole = crate::intent::adds_open(goal).filter(|_| spoken && mode == AgentMode::Desktop);
     let goal = whole.as_deref().unwrap_or(goal);
+    // "Which one?" after an answer about the screen: it was taken for small talk, and nothing was shown
+    if let Some(looked) = looked_lately(state).filter(|_| spoken && mode != AgentMode::Game && crate::page::asks_which(goal)) {
+        return run_which(state, my_gen, goal, Some(looked)).await;
+    }
     let resolved = state.resolve_it(goal).filter(|_| spoken && mode != AgentMode::Game);
     if let Some(r) = &resolved {
         state.push_log("info", format!("🧠 «{goal}» تعني: {r}")).await;
@@ -4884,12 +5059,17 @@ async fn scroll_there(state: &Arc<AppState>, my_gen: u64, goal: &str, order: cra
     let lang = state.language().await;
     let Some((window, _)) = front_window() else { return false };
     let areas = tokio::task::spawn_blocking(move || crate::scroll::areas(window)).await.unwrap_or_default();
-    let (sw, sh) = crate::screen::screen_size();
-    let norm = |r: [i32; 4]| ((r[0] + r[2]) * 500 / sw.max(1), (r[1] + r[3]) * 500 / sh.max(1));
+    let mon = crate::screen::active_monitor_rect();
+    let sw = mon[2] - mon[0];
+    let norm = |r: [i32; 4]| {
+        let (x0, y0) = crate::screen::px_to_norm_in(r[0], r[1], mon);
+        let (x1, y1) = crate::screen::px_to_norm_in(r[2], r[3], mon);
+        ((x0 + x1) / 2, (y0 + y1) / 2)
+    };
     let mut found = crate::scroll::only_one(&areas, &order.place, sw).map(|r| (norm(r), crate::scroll::turns(r[3] - r[1]), "ويندوز"));
     if found.is_none() {
         if let Some((x, y)) = point_at(state, my_gen, &format!("click the {}", order.place)).await {
-            let around = crate::scroll::around(&areas, (x * sw / 1000, y * sh / 1000), sw);
+            let around = crate::scroll::around(&areas, crate::screen::norm_to_px_in(x, y, mon), sw);
             // The very middle is what it says when there is no such list: the page was scrolled instead
             let guessed = around.is_none() && (x - 500).abs() <= 3 && (y - 500).abs() <= 3;
             found = (!guessed).then(|| around.map_or(((x, y), 6, "الصورة"), |r| (norm(r), crate::scroll::turns(r[3] - r[1]), "الصورة")));
@@ -4915,7 +5095,7 @@ fn scrolls(delta: i32, (x, y): (i32, i32), times: u32) -> Vec<Action> {
     let one = Action::Scroll { delta, x: Some(x), y: Some(y) };
     let mut out = vec![one.clone()];
     for _ in 1..times {
-        out.extend([Action::Wait { ms: 350 }, one.clone()]);
+        out.extend([Action::Wait { ms: 90 }, one.clone()]);
     }
     out
 }
@@ -4957,11 +5137,51 @@ async fn ask_meant(state: &Arc<AppState>, name: &str, command: String) {
     answer(state, state.language().await, format!("تقصد «{name}»؟ قل نعم أو لا."), format!("Do you mean {name}? Say yes or no.")).await;
 }
 
+/// The words that stand where the name of a program stands: "open the app that called Any Disk".
+fn name_in(goal: &str) -> Option<String> {
+    let t = crate::intent::words(goal);
+    let at = |l: &[&str]| t.iter().rposition(|w| l.contains(&w.norm.as_str()));
+    let small = |w: &str| matches!(w, "the" | "a" | "an" | "my" | "me" | "app" | "application" | "program" | "please" | "up" | "that" | "it" | "for" | "now" | "again");
+    let app = |w: &str| matches!(w, "app" | "application" | "program");
+    let from = at(&["called", "named"]).or_else(|| at(&["open", "launch", "start", "run", "find"]))? + 1;
+    let end = t.iter().enumerate().skip(from).find(|(i, w)| matches!(w.norm.as_str(), "on" | "in" | "and" | "then" | "from") || app(&w.norm) && *i > from + 1).map_or(t.len(), |e| e.0);
+    let name = t[from..end].iter().filter(|w| !small(&w.norm)).map(|w| w.orig.as_str()).collect::<Vec<_>>();
+    (!name.is_empty() && name.len() <= 4).then(|| name.join(" "))
+}
+
+/// The name in a sentence that is only "open NAME".
+fn bare_open(goal: &str) -> Option<String> {
+    let t = crate::intent::words(goal);
+    let small = |w: &str| matches!(w, "the" | "a" | "my" | "me" | "for" | "please" | "app" | "program" | "now" | "can" | "you" | "تطبيق" | "برنامج" | "لي" | "الحين" | "ممكن");
+    let mut rest = t.iter().filter(|w| !small(&w.norm));
+    let opens = rest.next().is_some_and(|w| matches!(w.norm.as_str(), "open" | "launch" | "start" | "run" | "افتح" | "شغل"));
+    let name: Vec<_> = rest.map(|w| w.orig.as_str()).collect();
+    let more = t.iter().any(|w| matches!(w.norm.as_str(), "and" | "then" | "in" | "on" | "from" | "و" | "في" | "من" | "ثم"));
+    (opens && !more && (1..=4).contains(&name.len())).then(|| name.join(" "))
+}
+
+/// "Any Disk" became "Disk Cleanup": when what was said sounds more like another program that is there, it stays.
+async fn name_as_said(goal: &str, made: &str) -> Option<String> {
+    let said = name_in(goal)?;
+    if said.eq_ignore_ascii_case(made.trim()) {
+        return None;
+    }
+    let (_, known) = heard_name(&said).await?;
+    let (a, b) = (crate::sound::score(&said, &known), crate::sound::score(&said, made));
+    (a >= 0.7 && a > b + 0.1 && !known.eq_ignore_ascii_case(made.trim())).then_some(said)
+}
+
 /// The program or site of this PC that the heard name sounds like, and whether that is sure.
 async fn heard_name(name: &str) -> Option<(bool, String)> {
     let heard = name.to_string();
     let found = tokio::task::spawn_blocking(move || {
         let mut all = crate::apps::names();
+        // Also what was never installed and only lies in the downloads
+        for f in crate::files::starters() {
+            if !all.iter().any(|n| n.eq_ignore_ascii_case(&f.name)) {
+                all.push(f.name);
+            }
+        }
         all.extend(crate::sound::SITES.iter().map(|s| s.to_string()));
         crate::sound::best(&heard, &all)
     });
@@ -5640,6 +5860,19 @@ async fn run_page(state: &Arc<AppState>, lang: Language, goal: &str) -> Option<b
 /// `None`: the usual way goes on.
 async fn run_understood(state: &Arc<AppState>, my_gen: u64, mode: AgentMode, goal: &str, before: (u64, String)) -> Option<bool> {
     let game = mode == AgentMode::Game;
+    // The numbers and the name are in the words themselves: "skip three time" became the next video
+    if let Some(secs) = crate::seek::parse(goal).filter(|_| !in_a_world()) {
+        return Some(run_seek(state, my_gen, secs).await);
+    }
+    if let Some(wanted) = crate::locate::parse(goal) {
+        return Some(run_find(state, my_gen, wanted).await);
+    }
+    if let Some(order) = windows_meant(goal).await.filter(|_| !game) {
+        return Some(run_tile(state, my_gen, order).await);
+    }
+    if let Some(order) = crate::desk::parse(goal) {
+        return Some(run_desk(state, my_gen, order).await);
+    }
     if is_exact(goal) || (game && crate::input::mouse_is_captured() && !is_question(goal)) {
         return None;
     }
@@ -5813,6 +6046,32 @@ async fn understand(state: &Arc<AppState>, my_gen: u64, goal: &str) -> Option<Ve
                 None => brain::read(&a)?,
             };
             crate::sense::settle(goal, &mut acts);
+            // The number that was said counts, not the one the model made of it
+            if acts.iter().all(|a| a.what.starts_with("skip_") && a.what == acts[0].what) {
+                if let Some(secs) = crate::seek::amount(goal) {
+                    acts.truncate(1);
+                    acts[0].text = secs.to_string();
+                }
+            }
+            // "Open any disk" is no button when nothing on the screen is called that; the model made up where to click
+            if let Some(name) = bare_open(goal).filter(|_| acts.iter().all(|a| matches!(a.what.as_str(), "click" | "press"))) {
+                let target = parse_target(&format!("click {name}"));
+                let windows = read_windows_within(1, Duration::from_millis(1500), Duration::from_millis(3000)).await;
+                if !target.is_some_and(|t| find_target(&t, &windows).is_some()) {
+                    if let Some((_, known)) = heard_name(&name).await.filter(|k| crate::sound::score(&name, &k.1) >= 0.7) {
+                        state.push_log("info", format!("👂 «{name}» أقرب لبرنامج «{known}» من زر في الشاشة.")).await;
+                        acts = vec![brain::Act { what: "open_app".into(), text: name }];
+                    }
+                }
+            }
+            if let [only] = acts.as_mut_slice() {
+                if only.what == "open_app" {
+                    if let Some(name) = name_as_said(goal, &only.text).await {
+                        state.push_log("info", format!("👂 قلت «{name}» مو «{}»، آخذ كلامك.", only.text)).await;
+                        only.text = name;
+                    }
+                }
+            }
             // After a search every question became one more: the capital of Japan was looked up. Asked about the bare words
             // the model decides again; "what about dogs" goes to the talk, which knows what was said before and can search too
             let asked_to = crate::intent::words(goal).iter().any(|w| matches!(w.norm.as_str(), "search" | "google" | "look" | "find" | "ابحث" | "دور" | "قوقل" | "جوجل"));
@@ -6313,6 +6572,14 @@ async fn carry_out_all(state: &Arc<AppState>, my_gen: u64, game: bool, goal: &st
             let (point, turns) = same_list(goal).unwrap_or(((500, 500), 5));
             run = Run::Do(scrolls(dir * turns, point, times));
         }
+        // "Go to the next tab three times": the model writes the step once and loses the number
+        let mut rounds = rounds_said(goal, &acts, i);
+        if let (true, Run::Do(a) | Run::Browser(a)) = (rounds > 1, &mut run) {
+            if let Some(more) = repeated(a, rounds) {
+                *a = more;
+                rounds = 1;
+            }
+        }
         // Clicked only to be copied, moved or deleted: a double click opened the file instead
         let marks = acts[i].what == "click"
             && acts.get(i + 1).is_some_and(|a| a.what == "press" && matches!(a.text.to_lowercase().replace(' ', "").as_str(), "ctrl+c" | "ctrl+x" | "delete" | "f2"));
@@ -6374,7 +6641,23 @@ async fn carry_out_all(state: &Arc<AppState>, my_gen: u64, game: bool, goal: &st
                 }
             }
         }
-        let ok = run_act(state, my_gen, goal, run, finished.join("; ")).await;
+        if rounds > 1 {
+            crate::input::watch_presses();
+        }
+        let mut ok = run_act(state, my_gen, goal, run, finished.join("; ")).await;
+        if rounds > 1 {
+            let seen = crate::input::presses_seen();
+            if ok && !has_question(state) && !is_cancelled(state, my_gen) {
+                if let Some(all) = press_again(state, my_gen, &seen, rounds - 1).await {
+                    ok = all;
+                } else {
+                    for _ in 1..rounds {
+                        let Some(run) = crate::brain::run(&acts[i]).filter(|_| ok && !has_question(state) && !is_cancelled(state, my_gen)) else { break };
+                        ok = run_act(state, my_gen, goal, run, finished.join("; ")).await;
+                    }
+                }
+            }
+        }
         if is_cancelled(state, my_gen) {
             return Some(false);
         }
@@ -6400,7 +6683,10 @@ async fn carry_out_all(state: &Arc<AppState>, my_gen: u64, game: bool, goal: &st
         }
         finished.push(what.clone());
         if i + 1 < n {
-            settle(state, my_gen, Duration::from_secs(5)).await;
+            let quick = ["skip_", "scroll_", "video_", "pc_", "press", "type", "pause", "play", "fullscreen", "brighter", "darker", "bluetooth", "minimize", "maximize", "next_tab", "prev_tab"];
+            // Clicks need the page to stand still again
+            let quick = quick.iter().any(|q| acts[i].what.starts_with(q)) && acts[i].what != "play_game" && acts[i + 1].what != "click";
+            settle(state, my_gen, if quick { Duration::from_millis(150) } else { Duration::from_secs(5) }).await;
         } else if acts[i].what == "search_google" {
             return Some(look_up(state, my_gen, goal, acts[i].text.trim(), true).await);
         }
@@ -7092,7 +7378,12 @@ async fn run_act(state: &Arc<AppState>, my_gen: u64, goal: &str, run: crate::bra
         Run::Words(text) => return run_step(state, my_gen, &step(text), done_before).await,
         Run::Wait(d) => return run_step(state, my_gen, &Step { wait: Some(d), ..Default::default() }, done_before).await,
         Run::Game => return run_step(state, my_gen, &Step { text: goal.to_string(), game: true, ..Default::default() }, done_before).await,
-        Run::Window(bigger) => return tokio::task::spawn_blocking(move || crate::uia::resize_front(bigger)).await.unwrap_or(false),
+        Run::Tile(Some(order)) => return run_tile(state, my_gen, order).await,
+        Run::Tile(None) => {
+            state.step_failed.store(true, Ordering::Relaxed);
+            answer(state, lang, "أي نافذة، ووين أحطها؟ مثل: حط المتصفح يسار والمفكرة يمين.".into(), "Which window, and where to? For example: put the browser on the left and Notepad on the right.".into()).await;
+            return false;
+        }
         // After "choose guest" the page belongs in that very window; opened from outside it lands in another profile
         Run::Do(actions) if done_before.contains("click ") && crate::intent::is_browser_title(&foreground_title()) => match actions.as_slice() {
             [Action::OpenUrl { url }] => vec![
@@ -7104,14 +7395,28 @@ async fn run_act(state: &Arc<AppState>, my_gen: u64, goal: &str, run: crate::bra
             _ => actions,
         },
         Run::Browser(actions) => {
-            let there = tokio::task::spawn_blocking(|| crate::uia::front_browser().is_some_and(focus_window)).await;
-            if !there.unwrap_or(false) {
+            let there = tokio::task::spawn_blocking(|| crate::uia::front_browser().map(focus_window)).await.unwrap_or(None);
+            if there == Some(false) {
+                answer(state, lang, "المتصفح مفتوح، بس ويندوز ما خلاني أقدمه للأمام. اضغط عليه وقلها مرة ثانية.".into(), "The browser is open, but Windows did not let me bring it to the front. Click on it and say it again.".into()).await;
+                return false;
+            }
+            if there.is_none() {
                 answer(state, lang, "ما فيه متصفح مفتوح.".into(), "No browser is open.".into()).await;
                 return false;
             }
             actions
         }
         Run::Do(actions) => actions,
+        Run::Seek(secs) => return run_seek(state, my_gen, secs).await,
+        Run::Point(what) if what.trim().is_empty() || crate::page::asks_which(goal) => return run_which(state, my_gen, goal, looked_lately(state)).await,
+        Run::Point(what) => return Box::pin(run_where(state, my_gen, &what, None)).await,
+        Run::Desk(Some(order)) if !matches!(order, crate::desk::Order::Put { .. } | crate::desk::Order::Near { .. }) || crate::desk::says_where(goal) => return run_desk(state, my_gen, order).await,
+        Run::Desk(_) => {
+            state.step_failed.store(true, Ordering::Relaxed);
+            answer(state, lang, "أي أيقونة، ووين أحطها؟ مثل: انقل أيقونة الرسام فوق يمين.".into(), "Which icon, and where to? For example: move the Paint icon to the top right.".into()).await;
+            return false;
+        }
+        Run::Find(name) => return run_find(state, my_gen, crate::locate::Wanted { name, kind: crate::locate::Kind::Any }).await,
         Run::App(name) => {
             let text = format!("open {name}");
             if fast_command(&text, "").is_some() {
@@ -7224,12 +7529,481 @@ async fn run_act(state: &Arc<AppState>, my_gen: u64, goal: &str, run: crate::bra
         let profile = MotionProfile { is_game: false, urgency: Urgency::Normal, speed, is_precision: false };
         let mut hand = st.hand();
         for a in &actions {
+            if is_cancelled(&st, my_gen) {
+                break;
+            }
             hand.execute(a, profile, &st.stop_flag);
         }
     })
     .await;
     state.push_log("step", format!("⚡ تنفيذ مباشر: [{}]", label.join(", "))).await;
     done.is_ok() && !is_cancelled(state, my_gen)
+}
+
+/// A game that holds the pointer. YouTube hides it too while a video plays, and that is no game.
+fn in_a_world() -> bool {
+    crate::input::mouse_is_captured() && !crate::uia::front_is_browser()
+}
+
+/// Moves the video by exactly so many seconds, all presses in one go. It pressed the 10 second key once, whatever
+/// number was said.
+async fn run_seek(state: &Arc<AppState>, my_gen: u64, secs: i32) -> bool {
+    let lang = state.language().await;
+    let speed = state.inner.read().await.cursor_speed;
+    let st = state.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        if is_cancelled(&st, my_gen) {
+            return None;
+        }
+        // Near the end it goes less far, and that is right
+        if let Some(went) = crate::system::seek(secs) {
+            return Some((secs.abs() - went.abs(), true));
+        }
+        let tube = crate::uia::front_youtube();
+        if !tube.or_else(crate::uia::front_browser).is_some_and(focus_window) {
+            return None;
+        }
+        let bar = crate::uia::video_bar(true);
+        // Without a video on the page the keys would write or turn over something else
+        if tube.is_none() && bar.is_none() {
+            return None;
+        }
+        let (mut tens, mut fives, left) = crate::seek::presses(secs);
+        if tube.is_none() {
+            // Only YouTube knows the keys for ten
+            (tens, fives) = (0, fives + 2 * tens);
+        }
+        let (ten, five) = if secs > 0 { ("l", "right") } else { ("j", "left") };
+        let profile = MotionProfile { is_game: false, urgency: Urgency::Normal, speed, is_precision: false };
+        let mut hand = st.hand();
+        for (key, n) in [(ten, tens), (five, fives)] {
+            for _ in 0..n {
+                if is_cancelled(&st, my_gen) {
+                    return Some((0, false));
+                }
+                hand.execute(&Action::KeyPress { key: key.into() }, profile, &st.stop_flag);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        let mut off = left;
+        // One or two seconds more or less: no key does that, the bar does when it is long enough
+        if let Some((_, _, all)) = bar.filter(|_| left != 0) {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Some((r, now, _)) = crate::uia::video_bar(false).filter(|b| b.2 == all && all / f64::from(b.0[2] - b.0[0]) <= 1.0) {
+                let to = (now + f64::from(left * secs.signum())).clamp(0.0, all);
+                let x = r[0] + (f64::from(r[2] - r[0]) * to / all).round() as i32;
+                let (x, y) = crate::screen::px_to_norm(x, (r[1] + r[3]) / 2);
+                if !is_cancelled(&st, my_gen) {
+                    hand.execute(&Action::Click { x, y }, profile, &st.stop_flag);
+                    off = 0;
+                }
+            }
+        }
+        Some((off, true))
+    })
+    .await;
+    let Ok(Some((off, ok))) = done else {
+        answer(state, lang, "ما لقيت فيديو أقدر أحركه.".into(), "I found no video that I can move.".into()).await;
+        return false;
+    };
+    if !ok || is_cancelled(state, my_gen) {
+        return false;
+    }
+    let went = secs - off * secs.signum();
+    state.push_log("step", format!("⏩ حركت الفيديو {went:+} ثانية (المطلوب {secs:+}).")).await;
+    if off != 0 {
+        answer(state, lang, format!("أقرب شي قدرت عليه {} ثانية.", went.abs()), format!("The closest I could do was {} seconds.", went.abs())).await;
+    }
+    true
+}
+
+/// What is to be done with the open windows, if the words are about them.
+async fn windows_meant(goal: &str) -> Option<crate::tile::Order> {
+    let (order, sure) = crate::tile::parse(goal)?;
+    if sure || crate::tile::lately(&order) {
+        return Some(order);
+    }
+    // "Put Chrome on the left": only a window if Chrome is open
+    let o = order.clone();
+    tokio::task::spawn_blocking(move || crate::tile::all_open(&o)).await.unwrap_or(false).then_some(order)
+}
+
+/// Arranges the open windows and says what became of it.
+async fn run_tile(state: &Arc<AppState>, my_gen: u64, order: crate::tile::Order) -> bool {
+    use crate::tile::{Order, Outcome};
+    let lang = state.language().await;
+    if crate::appwin::step_aside() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let at = Instant::now();
+    let o = order.clone();
+    let out = tokio::task::spawn_blocking(move || crate::tile::run(&o, my_gen)).await.unwrap_or(Outcome::Refused(Vec::new()));
+    state.push_log("step", format!("🪟 النوافذ: {order:?} ← {out:?} ({}ms)", at.elapsed().as_millis())).await;
+    if is_cancelled(state, my_gen) {
+        return false;
+    }
+    let list = |l: &[String]| l.join(", ");
+    let (ok, ar, en) = match out {
+        Outcome::Done { names, missing, overlap } => {
+            let (mut ar, mut en) = match &order {
+                Order::Undo => ("رجعت النوافذ مثل ما كانت.".to_string(), "The windows are back as they were.".to_string()),
+                Order::Tile => (format!("رتبت {} نوافذ على الشاشة.", names.len()), format!("I arranged {} windows on the screen.", names.len())),
+                Order::Share { .. } => (format!("قسمت الشاشة بين {}.", names.join(" و ")), format!("The screen is split between {}.", names.join(" and "))),
+                Order::Big(_) => (format!("كبرت {}.", list(&names)), format!("Maximized {}.", list(&names))),
+                Order::Small(_) => (format!("نزلت {}.", list(&names)), format!("Minimized {}.", list(&names))),
+                Order::Front(_) => (format!("جبت {} قدام.", list(&names)), format!("{} is in front.", list(&names))),
+                Order::Only(_) => (format!("خليت {} بس.", list(&names)), format!("Only {} is left.", list(&names))),
+                Order::Put(_) => (format!("حطيت {} مكانها.", list(&names)), format!("Placed {}.", list(&names))),
+                _ => (format!("غيرت حجم {}.", list(&names)), format!("Resized {}.", list(&names))),
+            };
+            if !overlap.is_empty() {
+                ar.push_str(&format!(" بس {} ما تصغر أكثر، فبعضها فوق بعض.", list(&overlap)));
+                en.push_str(&format!(" But {} would not get smaller, so they overlap.", list(&overlap)));
+            }
+            if !missing.is_empty() {
+                ar.push_str(&format!(" {} مو مفتوح.", list(&missing)));
+                en.push_str(&format!(" {} is not open.", list(&missing)));
+            }
+            (missing.is_empty(), ar, en)
+        }
+        Outcome::Maybe { said, name } => {
+            ask_meant(state, &name, order.ask(&said, &name)).await;
+            return true;
+        }
+        Outcome::Missing { said, there } => {
+            let all: Vec<_> = there.into_iter().map(|name| crate::files::Found { name, path: Default::default() }).collect();
+            if let Some(name) = likely_file(state, my_gen, &said, &all).await {
+                ask_meant(state, &name, order.ask(&said, &name)).await;
+                return true;
+            }
+            (false, format!("«{said}» مو مفتوح. افتحه أول وبعدها أرتبه لك."), format!("\"{said}\" is not open. Open it first, then I can arrange it."))
+        }
+        Outcome::Same(name) => (true, format!("{name} على هالحجم أصلاً، وما فيه مساحة أكثر."), format!("{name} is that size already, there is no more room.")),
+        Outcome::TooFew => (false, "ما فيه نوافذ كافية مفتوحة.".into(), "There are not enough open windows.".into()),
+        Outcome::NothingToUndo => (false, "ما غيرت مكان أي نافذة، فما عندي شي أرجعه.".into(), "I have not moved any window, so there is nothing to put back.".into()),
+        Outcome::Refused(l) => (false, format!("ما قدرت أغير {}. يمكن يشتغل كمسؤول أو معلق.", list(&l)), format!("I could not change {}. It may run as administrator, or hang.", list(&l))),
+    };
+    if !ok {
+        state.step_failed.store(true, Ordering::Relaxed);
+    }
+    answer(state, lang, ar, en).await;
+    ok
+}
+
+/// Moves icons on the desktop and says what really changed.
+async fn run_desk(state: &Arc<AppState>, my_gen: u64, order: crate::desk::Order) -> bool {
+    use crate::desk::{Order, Outcome};
+    let lang = state.language().await;
+    if !crate::only::may_leave() {
+        say_only(state).await;
+        return false;
+    }
+    state.push_log("step", format!("🗂️ أيقونات سطح المكتب: {}", order.say())).await;
+    let o = order.clone();
+    let out = tokio::task::spawn_blocking(move || crate::desk::run(&o)).await.unwrap_or(Outcome::Refused);
+    if is_cancelled(state, my_gen) {
+        return false;
+    }
+    let (ok, ar, en) = match out {
+        Outcome::Moved { moved, auto_off, names, .. } => {
+            let (mut ar, mut en) = match &order {
+                Order::Undo => ("رجعت الأيقونات مثل ما كانت.".to_string(), "The icons are back where they were.".to_string()),
+                Order::Arrange { .. } => (format!("رتبت سطح المكتب، نقلت {moved} أيقونة. إذا ما عجبك قل: رجع الأيقونات."), format!("Your desktop is arranged, I moved {moved} icons. If you don\u{2019}t like it, say: put the icons back.")),
+                _ if names.len() <= 3 => (format!("نقلت {}.", names.join("، ")), format!("Moved {}.", names.join(", "))),
+                _ => (format!("نقلت {moved} أيقونة."), format!("Moved {moved} icons.")),
+            };
+            if auto_off {
+                ar.push_str(" وقفت الترتيب التلقائي حق ويندوز، لأنه يرجعها مكانها.");
+                en.push_str(" I switched off the auto arrange of Windows, because it pulls them back.");
+            }
+            (true, ar, en)
+        }
+        Outcome::Same => (true, "هي أصلاً كذا.".into(), "They are that way already.".into()),
+        Outcome::Maybe { said, name } => {
+            ask_meant(state, &name, order.with(&said, &name).say()).await;
+            return true;
+        }
+        Outcome::Several(l) => {
+            let l = l.iter().take(6).cloned().collect::<Vec<_>>().join(", ");
+            (false, format!("لقيت أكثر من وحدة: {l}. قل لي الاسم كامل."), format!("I found several: {l}. Tell me the full name."))
+        }
+        Outcome::Missing { said, there } => {
+            // The name can be written in another language there
+            let all: Vec<_> = there.into_iter().map(|name| crate::files::Found { name, path: Default::default() }).collect();
+            if let Some(name) = likely_file(state, my_gen, &said, &all).await {
+                ask_meant(state, &name, order.with(&said, &name).say()).await;
+                return true;
+            }
+            (false, format!("ما فيه أيقونة باسم «{said}» على سطح المكتب."), format!("There is no icon called \"{said}\" on the desktop."))
+        }
+        Outcome::Full => (false, "ما تكفي مساحة سطح المكتب لها كلها، فما حركت شي.".into(), "They do not all fit on the desktop, so I moved nothing.".into()),
+        Outcome::NothingToUndo => (false, "ما حركت أيقونات من يوم اشتغلت، فما عندي شي أرجعه.".into(), "I have not moved any icons since I was started, so there is nothing to put back.".into()),
+        Outcome::Refused => (false, "ويندوز ما خلاني أحركها.".into(), "Windows did not let me move them.".into()),
+        Outcome::NoDesktop => (false, "ما قدرت أوصل لسطح المكتب.".into(), "I could not reach the desktop.".into()),
+    };
+    if !ok {
+        state.step_failed.store(true, Ordering::Relaxed);
+    }
+    answer(state, lang, ar, en).await;
+    ok
+}
+
+/// The last question about the screen and what was answered: "which one?" is about that.
+static LOOKED: std::sync::Mutex<Option<(Instant, String, String)>> = std::sync::Mutex::new(None);
+
+async fn note_looked(state: &AppState, question: &str) {
+    let reply = state.inner.read().await.last_reply.clone();
+    if !reply.trim().is_empty() {
+        *LOOKED.lock().unwrap() = Some((Instant::now(), question.to_string(), reply));
+    }
+}
+
+/// The answer about the screen that "which one?" means, unless something else was named since.
+fn looked_lately(state: &AppState) -> Option<(String, String)> {
+    let l = LOOKED.lock().unwrap().clone().filter(|l| l.0.elapsed() < Duration::from_secs(300))?;
+    let newer = state.focus.lock().unwrap().as_ref().is_some_and(|f| f.0 > l.0);
+    (!newer).then_some((l.1, l.2))
+}
+
+/// How sure the model is that this part of the screen shows it.
+async fn shows(state: &Arc<AppState>, rects: &[[i32; 4]], names: &[String]) -> Vec<f64> {
+    let r = rects.to_vec();
+    let Ok(Ok(parts)) = tokio::task::spawn_blocking(move || crate::screen::capture_parts(&r, 448)).await else { return vec![0.0; rects.len()] };
+    let (model, kv) = {
+        let g = state.inner.read().await;
+        (g.model.clone(), state.ctx_beside_live(g.kv_cache_tokens))
+    };
+    let eyes = live_eyes(state).await;
+    let live = state.live_acts() && eyes.is_none();
+    let (model, kv) = eyes.map_or((model, kv), |e| (e, EYES_CTX));
+    let mut out = Vec::new();
+    for (p, name) in parts.iter().zip(names) {
+        let check = format!("Does this picture show: {name}? Answer with one word, yes or no.");
+        out.push(if live { state.llama_omni.yes_chance(&check, p).await } else { state.ollama.yes_chance(&model, &check, p, kv.clamp(2048, 16384)).await }.unwrap_or(0.0));
+    }
+    out
+}
+
+/// Finds things in the picture of the screen, with a frame around each. `about` says which ones.
+async fn frames_of(state: &Arc<AppState>, my_gen: u64, about: &str) -> Vec<(String, [i32; 4], f64)> {
+    let Ok(Ok(f)) = tokio::task::spawn_blocking(|| capture_jpeg_with_grid(1280, 720, 85, false, false)).await else { return Vec::new() };
+    let mon = f.monitor;
+    let form = serde_json::json!({ "type": "object", "properties": { "things": { "type": "array", "maxItems": 6, "items": {
+        "type": "object",
+        "properties": { "label": { "type": "string" }, "bbox_2d": { "type": "array", "items": { "type": "integer" }, "minItems": 4, "maxItems": 4 } },
+        "required": ["label", "bbox_2d"]
+    } } }, "required": ["things"] });
+    let ask = format!(
+        "This picture is the user\u{2019}s screen now. {about}\nGive every such thing that you can really see in the picture its label (a few plain words that tell it from the others) and bbox_2d [x1, y1, x2, y2], \
+         tight around it, each number from 0 to 1000. Only the things themselves, not the text that talks about them. An empty list if none is there."
+    );
+    let raw = tokio::select! {
+        r = ask_mind(state, serde_json::json!([{ "role": "user", "content": ask, "images": [f.base64] }]), Some(&form)) => r,
+        _ = wait_cancelled(state, my_gen) => return Vec::new(),
+    };
+    let found = match raw.and_then(|r| Ok(serde_json::from_str::<serde_json::Value>(&r)?)) {
+        Ok(v) => boxes_in(&v, mon),
+        Err(e) => {
+            state.push_log("warn", format!("ما قدرت أقرأ أماكن الأشياء: {e}")).await;
+            Vec::new()
+        }
+    };
+    if found.is_empty() {
+        return Vec::new();
+    }
+    // What Windows knows by place it knows exactly
+    let windows = read_windows_within(2, Duration::from_millis(1000), Duration::from_millis(2000)).await;
+    let known: Vec<[i32; 4]> = windows.iter().flat_map(|w| w.items.iter().map(|i| i.rect)).collect();
+    let (names, rects): (Vec<String>, Vec<[i32; 4]>) = found
+        .into_iter()
+        .map(|(n, r)| (n, known.iter().copied().filter(|k| overlap(*k, r) > 0.6).max_by(|a, b| overlap(*a, r).total_cmp(&overlap(*b, r))).unwrap_or(r)))
+        .unzip();
+    let sure = shows(state, &rects, &names).await;
+    let all: Vec<_> = names.into_iter().zip(rects).zip(sure).map(|((n, r), s)| (n, r, s)).collect();
+    state.push_log("info", format!("👁️ {}", all.iter().map(|a| format!("«{:.40}» {:?} {:.0}%", a.0, a.1, a.2 * 100.0)).collect::<Vec<_>>().join(" | "))).await;
+    all.into_iter().filter(|a| a.2 >= 0.3).collect()
+}
+
+/// The frames that the model gave, in pixels. The same thing twice counts once, and the whole screen is no answer.
+fn boxes_in(v: &serde_json::Value, mon: [i32; 4]) -> Vec<(String, [i32; 4])> {
+    let mut out: Vec<(String, [i32; 4])> = Vec::new();
+    for t in v["things"].as_array().into_iter().flatten() {
+        let b: Vec<i32> = t["bbox_2d"].as_array().into_iter().flatten().filter_map(|n| n.as_i64()).map(|n| n.clamp(0, 1000) as i32).collect();
+        let (Some(name), &[x0, y0, x1, y1]) = (t["label"].as_str().map(str::trim).filter(|n| !n.is_empty()), b.as_slice()) else { continue };
+        if x1 - x0 < 4 || y1 - y0 < 4 || (x1 - x0) * (y1 - y0) > 900_000 {
+            continue;
+        }
+        let (a, b) = (crate::screen::norm_to_px_in(x0, y0, mon), crate::screen::norm_to_px_in(x1, y1, mon));
+        let r = [a.0, a.1, b.0, b.1];
+        if !out.iter().any(|o| overlap(o.1, r) > 0.6) {
+            out.push((name.to_string(), r));
+        }
+    }
+    out
+}
+
+/// The part that two rectangles share, of what they cover together: 0 to 1.
+fn overlap(a: [i32; 4], b: [i32; 4]) -> f64 {
+    let area = |r: [i32; 4]| f64::from((r[2] - r[0]).max(0)) * f64::from((r[3] - r[1]).max(0));
+    let both = area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+    both / (area(a) + area(b) - both).max(1.0)
+}
+
+/// "Which one do you mean?", "mark it for me": a frame around what the last answer was about, numbers when it is several.
+async fn run_which(state: &Arc<AppState>, my_gen: u64, said: &str, looked: Option<(String, String)>) -> bool {
+    let lang = state.language().await;
+    if crate::appwin::step_aside() {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+    }
+    let talked = looked.or_else(|| state.talk.lock().unwrap().back().filter(|t| t.0.elapsed() < Duration::from_secs(300)).map(|t| (t.1.clone(), t.2.clone())));
+    let Some((asked, reply)) = talked else {
+        answer(state, lang, "وش تقصد بالضبط؟ قل لي اسمه.".into(), "Which one do you mean? Tell me its name.".into()).await;
+        return true;
+    };
+    let tongue = if lang == Language::Ar { " Write the labels in Arabic." } else { "" };
+    let about = format!("Before, the user asked you about the screen: \"{asked:.300}\" You answered: \"{reply:.500}\" Now the user says: \"{said:.150}\", and wants to see on the screen what your answer is about: only what your answer names, nothing else. If your answer says that it is not there or that you do not see it, the list is empty.{tongue}");
+    let found = frames_of(state, my_gen, &about).await;
+    if is_cancelled(state, my_gen) {
+        return false;
+    }
+    show_found(state, lang, found).await
+}
+
+async fn show_found(state: &Arc<AppState>, lang: Language, found: Vec<(String, [i32; 4], f64)>) -> bool {
+    const STAY_MS: u64 = 12_000;
+    let short = |n: &str| n.chars().take(60).collect::<String>();
+    match found.as_slice() {
+        [] => {
+            let ar = "ما عاد أشوفه على الشاشة الحين. إذا كان في فيديو، رجعه شوي واسألني مرة ثانية.";
+            answer(state, lang, ar.into(), "I can\u{2019}t see it on the screen any more. If it was in a video, go back a little and ask me again.".into()).await;
+        }
+        [(name, rect, sure)] => {
+            crate::mark::show(crate::mark::Shape::Square, *rect, STAY_MS);
+            let name = short(name);
+            let (ar, en) = if *sure >= 0.7 { (format!("هذا: {name}."), format!("This one: {name}.")) } else { (format!("مو متأكد، بس أتوقع هذا: {name}."), format!("I\u{2019}m not sure, but I think it is this one: {name}.")) };
+            answer(state, lang, ar, en).await;
+        }
+        many => {
+            crate::mark::show_numbers(&many.iter().map(|m| m.1).collect::<Vec<_>>(), STAY_MS);
+            // Six times "menu item" helps nobody
+            if many.iter().all(|m| m.0 == many[0].0) {
+                let (n, name) = (many.len(), short(&many[0].0));
+                answer(state, lang, format!("لقيت {n}، كلها {name}. حددتها لك بالأرقام."), format!("I found {n}, all of them {name}. They are marked with numbers.")).await;
+                return true;
+            }
+            let list = many.iter().enumerate().map(|(i, m)| format!("{}: {}", i + 1, short(&m.0))).collect::<Vec<_>>().join(", ");
+            answer(state, lang, format!("حددتها لك بالأرقام. {list}."), format!("I marked them with numbers. {list}.")).await;
+        }
+    }
+    true
+}
+
+/// Looks for a file, folder or program among the files of this PC and shows it.
+async fn run_find(state: &Arc<AppState>, my_gen: u64, wanted: crate::locate::Wanted) -> bool {
+    use crate::locate::{self, Kind};
+    let lang = state.language().await;
+    if wanted.name.trim().is_empty() {
+        state.step_failed.store(true, Ordering::Relaxed);
+        answer(state, lang, "وش اسمه؟ قل لي: دور لي مجلد، واسمه.".into(), "What is it called? Say: find the folder, and its name.".into()).await;
+        return false;
+    }
+    if !crate::only::may_leave() {
+        say_only(state).await;
+        return false;
+    }
+    let name = wanted.name.clone();
+    state.push_log("info", format!("🔎 أدور في الجهاز عن «{name}»...")).await;
+    let ask = wanted.clone();
+    let found = tokio::task::spawn_blocking(move || locate::find(&ask));
+    let found = tokio::select! {
+        f = found => f.unwrap_or_default(),
+        _ = wait_cancelled(state, my_gen) => return false,
+    };
+    let Some(first) = found.first().cloned() else {
+        // "Any disk" is AnyDesk
+        if matches!(wanted.kind, Kind::Any | Kind::App) {
+            if let Some((_, known)) = heard_name(&name).await {
+                ask_meant(state, &known, format!("open {known}")).await;
+                return true;
+            }
+        }
+        state.step_failed.store(true, Ordering::Relaxed);
+        answer(state, lang, format!("دورت في جهازك وما لقيت «{name}»."), format!("I looked on this PC and found nothing called \"{name}\".")).await;
+        return false;
+    };
+    let path = first.path.clone();
+    let ok = tokio::task::spawn_blocking(move || locate::show(&path)).await.unwrap_or(false);
+    state.push_log("step", format!("📂 لقيت {}: {}", found.len(), found.iter().take(5).map(|f| f.path.display().to_string()).collect::<Vec<_>>().join(" | "))).await;
+    let place = |f: &crate::files::Found| f.path.parent().and_then(|p| p.file_name()).map_or_else(|| f.path.display().to_string(), |p| p.to_string_lossy().to_string());
+    let (ar, en) = if let [one] = found.as_slice() {
+        (format!("لقيته في {}.", place(one)), format!("Found it in {}.", place(one)))
+    } else {
+        let more = found.iter().skip(1).take(3).map(place).collect::<Vec<_>>().join(", ");
+        (
+            format!("لقيت {} بهالاسم. عرضت لك اللي في {}، والباقي في: {more}.", found.len(), place(&first)),
+            format!("I found {} with that name. This one is in {}, others are in: {more}.", found.len(), place(&first)),
+        )
+    };
+    answer(state, lang, ar, en).await;
+    ok
+}
+
+/// A step made only of keys or the wheel, done `n` times in one go. Each round waited more than a second before.
+async fn run_quick(state: &Arc<AppState>, my_gen: u64, text: &str, n: u32) -> Option<bool> {
+    if let Some(secs) = crate::seek::parse(text) {
+        return Some(run_seek(state, my_gen, secs.saturating_mul(n as i32).clamp(-21_600, 21_600)).await);
+    }
+    let fast = fast_command(text, &foreground_title()).filter(|f| f.verify_title.is_none())?;
+    let actions = repeated(&fast.actions, n.min(100))?;
+    let ok = run_act_boxed(state, my_gen, crate::brain::Run::Do(actions)).await;
+    if ok {
+        state.push_log("info", format!("🔂 تكرر الأمر {n} مرة.")).await;
+    }
+    Some(ok)
+}
+
+/// Presses the same thing `n` more times. `None` when it was more than one press, or something else lies there now.
+async fn press_again(state: &Arc<AppState>, my_gen: u64, seen: &[Action], n: u32) -> Option<bool> {
+    if let [Action::Click { x, y }] = seen {
+        let (x, y) = (*x, *y);
+        let under = move || crate::uia::name_at(x, y);
+        let first = tokio::task::spawn_blocking(under).await.ok().flatten()?;
+        for _ in 0..n {
+            // Two clicks that follow closer than this are a double click
+            pause(state, my_gen, Duration::from_millis(550)).await;
+            if is_cancelled(state, my_gen) {
+                return Some(false);
+            }
+            if tokio::task::spawn_blocking(under).await.ok().flatten().as_ref() != Some(&first) {
+                state.push_log("warn", "تغير اللي تحت المؤشر، وقفت التكرار.").await;
+                return Some(false);
+            }
+            if !run_act_boxed(state, my_gen, crate::brain::Run::Do(vec![Action::Click { x, y }])).await {
+                return Some(false);
+            }
+        }
+        return Some(true);
+    }
+    let actions = repeated(seen, n)?;
+    Some(run_act_boxed(state, my_gen, crate::brain::Run::Do(actions)).await)
+}
+
+/// The same keys again and again, with only as much time between them as programs need. `None`: more than keys.
+fn repeated(actions: &[Action], n: u32) -> Option<Vec<Action>> {
+    let gap = match actions {
+        [Action::Scroll { .. }] => 90,
+        [Action::KeyPress { .. }] => 40,
+        // Pages back and forward, or a video that has to load
+        [Action::Hotkey { keys }] if keys.iter().any(|k| k == "alt") || keys.iter().any(|k| k == "n") && keys.iter().any(|k| k == "shift") => 700,
+        [Action::Hotkey { .. }] => 120,
+        _ => return None,
+    };
+    let mut out = actions.to_vec();
+    for _ in 1..n {
+        out.push(Action::Wait { ms: gap });
+        out.extend_from_slice(actions);
+    }
+    Some(out)
 }
 
 /// An answer like in any conversation: it knows what was said before and what it did last.
@@ -7400,6 +8174,9 @@ async fn talk_with(state: &Arc<AppState>, my_gen: u64, said: &str, last_command:
     }
     // Read out by the voice of the language it is written in
     answer(state, if is_arabic(&reply) { Language::Ar } else { Language::En }, reply.clone(), reply).await;
+    if look {
+        note_looked(state, said).await;
+    }
     true
 }
 
@@ -7573,6 +8350,18 @@ async fn run_words(state: &Arc<AppState>, my_gen: u64, goal: &str, total: Option
     }
     if let Some(n) = crate::context::folder_tabs(goal) {
         return Some(run_folder_tabs(state, my_gen, n).await);
+    }
+    if let Some(secs) = crate::seek::parse(goal).filter(|_| !in_a_world()) {
+        return Some(run_seek(state, my_gen, secs).await);
+    }
+    if let Some(wanted) = crate::locate::parse(goal) {
+        return Some(run_find(state, my_gen, wanted).await);
+    }
+    if let Some(order) = windows_meant(goal).await.filter(|_| !in_a_world()) {
+        return Some(run_tile(state, my_gen, order).await);
+    }
+    if let Some(order) = crate::desk::parse(goal) {
+        return Some(run_desk(state, my_gen, order).await);
     }
     let complex = crate::plan::is_complex(goal);
     if !complex {
@@ -8169,7 +8958,7 @@ async fn run_plan(state: &Arc<AppState>, my_gen: u64, steps: Vec<Step>) -> bool 
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
-            settle(state, my_gen, Duration::from_secs(5)).await;
+            settle(state, my_gen, wait_after(&step.text)).await;
         }
     }
     show_plan(state, &steps, n).await;
@@ -8204,6 +8993,33 @@ async fn run_plan(state: &Arc<AppState>, my_gen: u64, steps: Vec<Step>) -> bool 
     true
 }
 
+/// How often step `i` is to be done. The model writes a step once, and the number that was said got lost.
+fn rounds_said(goal: &str, acts: &[crate::brain::Act], i: usize) -> u32 {
+    let what = acts[i].what.as_str();
+    // These have their own number, or mean nothing done twice
+    if what.starts_with("scroll_") || what.starts_with("skip_") || matches!(what, "talk" | "screen" | "look_up" | "wait" | "find_file" | "play_game" | "type" | "open_app" | "open_site" | "search_google" | "search_youtube") {
+        return 1;
+    }
+    // The model already wrote it out
+    if acts.iter().filter(|a| **a == acts[i]).count() > 1 {
+        return 1;
+    }
+    let said = if acts.len() == 1 {
+        crate::seek::times(goal).or_else(|| crate::seek::tabs(goal).filter(|_| matches!(what, "new_tab" | "close_tab")))
+    } else {
+        // Which of the steps it belongs to is only sure when the sentence has as many parts
+        let parts = plan(goal);
+        (parts.len() == acts.len()).then(|| parts[i].times).flatten()
+    };
+    said.unwrap_or(1).clamp(1, 50)
+}
+
+/// How long a step may keep the next one waiting. A playing video never stands still, so it was always 5 seconds.
+fn wait_after(step: &str) -> Duration {
+    let keys = fast_command(step, "").is_some_and(|f| f.verify_title.is_none() && repeated(&f.actions, 1).is_some());
+    Duration::from_millis(if keys || crate::seek::parse(step).is_some() || crate::system::parse(step).is_some() { 150 } else { 5000 })
+}
+
 /// Sleeps, but wakes up as soon as the task is stopped.
 async fn pause(state: &AppState, my_gen: u64, d: Duration) {
     tokio::select! {
@@ -8227,6 +9043,11 @@ async fn run_step(state: &Arc<AppState>, my_gen: u64, step: &Step, done_before: 
             return ok && !is_cancelled(state, my_gen);
         }
     }
+    if let (Some(n), false, None, None, false) = (step.times, step.game, step.every, step.total, step.hold) {
+        if let Some(ok) = run_quick(state, my_gen, &step.text, n).await {
+            return ok && !is_cancelled(state, my_gen);
+        }
+    }
     let started = Instant::now();
     let deadline = step.total.map(|d| started + d);
     let mode = if step.game { AgentMode::Game } else { AgentMode::Desktop };
@@ -8236,6 +9057,10 @@ async fn run_step(state: &Arc<AppState>, my_gen: u64, step: &Step, done_before: 
         return run_single_task(state, my_gen, mode, &step.text, None, ctx).await;
     }
     let (mut pass, mut failed) = (0u32, 0u32);
+    let counted = step.times.filter(|n| *n > 1 && step.every.is_none() && step.total.is_none() && !step.hold);
+    if counted.is_some() {
+        crate::input::watch_presses();
+    }
     loop {
         pass += 1;
         let at = Instant::now();
@@ -8254,6 +9079,16 @@ async fn run_step(state: &Arc<AppState>, my_gen: u64, step: &Step, done_before: 
         if !step.repeats() {
             return ok;
         }
+        // It took one press: the other rounds are the same press, without asking the model again each time
+        if let (Some(n), 1) = (counted, pass) {
+            let seen = crate::input::presses_seen();
+            if ok && !has_question(state) {
+                if let Some(ok) = press_again(state, my_gen, &seen, n - 1).await {
+                    state.push_log("info", format!("🔂 تكرر الأمر {n} مرة.")).await;
+                    return ok;
+                }
+            }
+        }
         failed = if ok { 0 } else { failed + 1 };
         if failed >= 3 {
             return false;
@@ -8261,8 +9096,8 @@ async fn run_step(state: &Arc<AppState>, my_gen: u64, step: &Step, done_before: 
         if step.times.is_some_and(|n| pass >= n) {
             break;
         }
-        // Without a stated interval, leave the user time to see each round
-        let gap = step.every.unwrap_or(Duration::from_millis(1200));
+        // Without an end the user needs time to see each round and stop it; a number of times is just done
+        let gap = step.every.unwrap_or(Duration::from_millis(if step.times.is_some() { 150 } else { 1200 }));
         let next = if step.every.is_some() { at + gap } else { Instant::now() + gap };
         if deadline.is_some_and(|end| next >= end) {
             if let Some(end) = deadline {
@@ -8858,6 +9693,7 @@ async fn run_single_task(
         };
         // Exact element positions from Windows, so the model does not have to estimate them
         let mut spots: Vec<crate::history::Spot> = Vec::new();
+        let mut som_legend: Option<String> = None;
         let elements = if desktop {
             let mut windows =
                 read_windows_within(3, Duration::from_millis(300), Duration::from_millis(900))
@@ -8870,15 +9706,52 @@ async fn run_single_task(
                     i.kind == ItemKind::Control && ["wi-fi", "wifi", "airplane mode", "واي فاي", "wi‑fi", "وضع الطيران"].iter().any(|w| n.contains(w))
                 };
                 exec.avoid.extend(front.items.iter().filter(network).map(|i| i.rect));
+                // Set-of-Marks: annotate unlabeled icon controls so the model reads exact centers
+                if mode == AgentMode::Desktop
+                    && frames_b64.len() == 1
+                    && !front.unnamed.is_empty()
+                    && (step > 1 || front.items.len() < 8 || studied(&frame, false).is_none())
+                {
+                    let marked: Vec<_> = front.unnamed.iter().take(18).collect();
+                    let rects: Vec<[i32; 4]> = marked.iter().map(|i| i.rect).collect();
+                    if let Some((_, b64)) =
+                        crate::screen::draw_som_marks(&frame.jpeg_bytes, &rects, frame.monitor, quality)
+                    {
+                        frames_b64[0] = b64;
+                        let parts: Vec<String> = marked
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, i)| {
+                                let (cx, cy) = i.center_px();
+                                let (nx, ny) =
+                                    crate::screen::px_to_norm_in(cx, cy, frame.monitor);
+                                let kind_lbl = match i.kind {
+                                    ItemKind::Field => "field",
+                                    _ => "icon",
+                                };
+                                format!("#{} {kind_lbl} ({nx},{ny})", idx + 1)
+                            })
+                            .collect();
+                        som_legend = Some(format!(
+                            "Unlabeled controls marked with amber numbers on screenshot: {}. Use their exact (x,y) center if clicking them.",
+                            parts.join(", ")
+                        ));
+                    }
+                }
                 // Desktop icons and files stay reachable beside the front window
                 front.items.extend(
                     windows.flat_map(|w| w.items).filter(|i| i.kind == ItemKind::File),
                 );
-                spots = crate::history::spots(&front.items, crate::screen::screen_size());
+                spots = crate::history::spots_in(&front.items, frame.monitor);
                 describe_elements(&active_goal, &front, 40)
             })
         } else {
             None
+        };
+        let elements = match (elements, som_legend) {
+            (Some(e), Some(l)) => Some(format!("{e}\n{l}")),
+            (None, Some(l)) => Some(l),
+            (e, None) => e,
         };
         // Where the program ends: what lies outside belongs to something else
         let elements = match crate::uia::front_box().filter(|_| desktop) {
@@ -9122,6 +9995,101 @@ async fn run_single_task(
                         early_barge_break = true;
                     }
                     Err(e)
+                }
+            }
+        } else if mode != AgentMode::Ask
+            && crate::ollama::detect_model_style(&model) == crate::ollama::ModelStyle::Json
+        {
+            // Stream Ollama JSON actions early so pointer moves begin before `speak` finishes.
+            let (early_tx, mut early_rx) = tokio::sync::mpsc::unbounded_channel::<Action>();
+            let early_profile = MotionProfile {
+                is_game: mode == AgentMode::Game,
+                urgency: goal_urgency.unwrap_or(Urgency::Normal),
+                speed: cursor_speed,
+                is_precision: false,
+            };
+            exec.controller.set_virtual_mode(virtual_now);
+            let state_for_exec = state.clone();
+            let exec_handle = tokio::task::spawn_blocking(move || {
+                let mut act_start_opt: Option<Instant> = None;
+                while let Some(act) = early_rx.blocking_recv() {
+                    if state_for_exec.stop_flag.load(Ordering::Relaxed)
+                        || state_for_exec.task_gen.load(Ordering::SeqCst) != my_gen
+                    {
+                        break;
+                    }
+                    let _ = act_start_opt.get_or_insert_with(Instant::now);
+                    exec.feed(&act, early_profile, &state_for_exec.stop_flag);
+                }
+                let elapsed = act_start_opt
+                    .map(|s| s.elapsed().as_millis())
+                    .unwrap_or(0);
+                let rep = exec.finish_step();
+                (exec, rep, elapsed)
+            });
+
+            let ollama_res = tokio::select! {
+                r = state.ollama.step_stream(
+                    &model,
+                    mode,
+                    lang,
+                    goal,
+                    &memory_ctx,
+                    current_substep.as_deref(),
+                    &history,
+                    &frames_b64,
+                    cursor_norm,
+                    notes.as_deref(),
+                    (target_w, target_h),
+                    kv_cache_tokens,
+                    Some(&early_tx),
+                ) => Some(r),
+                _ = wait_cancelled(state, my_gen) => None,
+            };
+
+            match ollama_res {
+                Some(Ok((mr, llm_ms, emitted_count))) => {
+                    for rem in mr.actions.iter().skip(emitted_count) {
+                        let _ = early_tx.send(rem.clone());
+                    }
+                    drop(early_tx);
+                    let (returned, rep, ms) = exec_handle.await.unwrap();
+                    exec = returned;
+                    report = rep;
+                    action_ms = ms;
+                    already_executed = true;
+                    if exec.avoided {
+                        state.step_failed.store(true, Ordering::Relaxed);
+                        let ar = "ما لقيت هذا الزر في الصفحة، فما ضغطت على شي. جرّب تنزل الصفحة أو قل لي جنب وش.";
+                        let en = "I can't find that button on the page, so I clicked nothing. Scroll to it or tell me what it is next to.";
+                        answer(state, lang, ar.into(), en.into()).await;
+                        return true;
+                    }
+                    Ok((mr, llm_ms))
+                }
+                Some(Err(e)) => {
+                    drop(early_tx);
+                    let (returned, rep, ms) = exec_handle.await.unwrap();
+                    exec = returned;
+                    if rep.summaries.is_empty() {
+                        Err(e)
+                    } else {
+                        // Part of it is done already: asked again as if nothing had happened, it typed the text twice
+                        state.push_log("warn", format!("انقطع رد الموديل بعد ما نفذت: {}", rep.summaries.join(", "))).await;
+                        report = rep;
+                        action_ms = ms;
+                        already_executed = true;
+                        let mut half = crate::ollama::parse_model_response("{\"thought\":\"\",\"actions\":[]}").unwrap_or_else(|_| unreachable!("an empty answer can be read"));
+                        half.raw_json = "{\"actions\":[{\"type\":\"cut off\"}]}".into();
+                        Ok((half, ms))
+                    }
+                }
+                None => {
+                    drop(early_tx);
+                    let (returned, _, _) = exec_handle.await.unwrap();
+                    exec = returned;
+                    state.tts.drop_live();
+                    break 'steps;
                 }
             }
         } else {
@@ -9544,10 +10512,51 @@ async fn run_single_task(
                     unique_join(&dropped)
                 ));
             } else if last_diff == Some(0.0) {
-                notes.push(
-                    "WARNING: the last action changed nothing on screen. Use a different target or method."
-                        .to_string(),
-                );
+                if let (true, Some(missed_pt)) = (no_effect_streak == 1, last_click) {
+                    if let Some(refined) = refine_missed_click_zoom(
+                        state,
+                        &model,
+                        use_llama_rt,
+                        &active_goal,
+                        missed_pt,
+                        kv_cache_tokens,
+                    )
+                    .await
+                    {
+                        match refined {
+                            Some((rx, ry))
+                                if (rx - missed_pt.0).abs().max((ry - missed_pt.1).abs()) >= 4 =>
+                            {
+                                notes.push(format!(
+                                    "ZOOM REFINEMENT: your click at ({},{}) missed slightly; zoomed inspection shows the exact target center is at ({rx},{ry}). Click ({rx},{ry}) now.",
+                                    missed_pt.0, missed_pt.1
+                                ));
+                            }
+                            None => {
+                                notes.push(format!(
+                                    "ZOOM CHECK: the target is NOT anywhere near ({},{}). Do NOT click that corner/area again — look at the opposite side of the window (remember RTL puts Close/buttons on the opposite side) or use a keyboard shortcut.",
+                                    missed_pt.0, missed_pt.1
+                                ));
+                            }
+                            _ => {
+                                notes.push(
+                                    "WARNING: the last action changed nothing on screen. Use a different target or method."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    } else {
+                        notes.push(
+                            "WARNING: the last action changed nothing on screen. Use a different target or method."
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    notes.push(
+                        "WARNING: the last action changed nothing on screen. Use a different target or method."
+                            .to_string(),
+                    );
+                }
             }
             if let Some(s) = search.as_ref().filter(|_| !exec.guard.has_typed()) {
                 notes.push(search_note(&s.query));
@@ -9639,6 +10648,62 @@ async fn run_single_task(
     .await;
 
     completed_cleanly
+}
+
+/// Crop & Zoom refinement after a missed click (`diff == 0.0`): inspects a sharp native-resolution
+/// `380x240` region around the failed click and maps any refined target back to full-monitor `(0..1000)`.
+/// Returns `Some(Some((x, y)))` when refined, `Some(None)` when the target is not in that region,
+/// or `None` if capture/model failed.
+async fn refine_missed_click_zoom(
+    state: &Arc<AppState>,
+    model: &str,
+    use_llama_rt: bool,
+    goal: &str,
+    (cx, cy): (i32, i32),
+    kv: u32,
+) -> Option<Option<(i32, i32)>> {
+    let (px, py) = crate::screen::norm_to_px(cx, cy);
+    let (crop_b64, crop, mon) =
+        tokio::task::spawn_blocking(move || crate::screen::capture_zoom_crop(px, py, 380, 240))
+            .await
+            .ok()?
+            .ok()?;
+    let prompt = format!(
+        "This zoomed crop surrounds a missed click (marked by a red crosshair). Goal: \"{goal}\". \
+         If the target button/icon/element is visible inside this crop, return visible=true and its exact center (x,y) on a 0..1000 grid of THIS crop. \
+         If the target is NOT inside this crop, return visible=false with x=0,y=0. Respond JSON only."
+    );
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "visible": { "type": "boolean" },
+            "x": { "type": "integer", "minimum": 0, "maximum": 1000 },
+            "y": { "type": "integer", "minimum": 0, "maximum": 1000 }
+        },
+        "required": ["visible", "x", "y"]
+    });
+    let val = if use_llama_rt {
+        state
+            .llama_omni
+            .look(&prompt, &[crop_b64], None, &schema)
+            .await
+            .ok()?
+    } else {
+        let msgs = serde_json::json!([{ "role": "user", "content": prompt, "images": [crop_b64] }]);
+        let raw = state
+            .ollama
+            .say(model, &msgs, Some(&schema), kv.clamp(2048, 16384))
+            .await
+            .ok()?;
+        serde_json::from_str::<serde_json::Value>(raw.trim()).ok()?
+    };
+    if !val["visible"].as_bool().unwrap_or(false) {
+        return Some(None);
+    }
+    let rx = val["x"].as_i64()?.clamp(0, 1000) as i32;
+    let ry = val["y"].as_i64()?.clamp(0, 1000) as i32;
+    let (abs_px, abs_py) = crate::screen::norm_to_px_in(rx, ry, crop);
+    Some(Some(crate::screen::px_to_norm_in(abs_px, abs_py, mon)))
 }
 
 /// Clicks a visible Start / Play / Restart button of the game in front, if Windows knows of one.

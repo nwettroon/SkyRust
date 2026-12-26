@@ -116,11 +116,12 @@ fn thinks_first(model: &str) -> bool {
 }
 
 /// Reads an answer while it is written; `on` gets all of it so far each time.
-async fn written(mut resp: reqwest::Response, mut on: impl FnMut(&str)) -> Result<String> {
+/// Returning `false` stops reading early (e.g. when switching to renamed sorted schema fields).
+async fn written(mut resp: reqwest::Response, mut on: impl FnMut(&str) -> bool) -> Result<String> {
     let (mut all, mut left) = (String::new(), Vec::new());
-    let mut line = |bytes: &[u8]| -> Result<()> {
+    let mut line = |bytes: &[u8]| -> Result<bool> {
         if bytes.iter().all(u8::is_ascii_whitespace) {
-            return Ok(());
+            return Ok(false);
         }
         let v: serde_json::Value = serde_json::from_slice(bytes)?;
         if let Some(e) = v["error"].as_str() {
@@ -128,19 +129,49 @@ async fn written(mut resp: reqwest::Response, mut on: impl FnMut(&str)) -> Resul
         }
         if let Some(more) = v["message"]["content"].as_str().filter(|m| !m.is_empty()) {
             all.push_str(more);
-            on(&all);
+            if !on(&all) {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     };
     while let Some(chunk) = resp.chunk().await? {
         left.extend_from_slice(&chunk);
         while let Some(end) = left.iter().position(|b| *b == b'\n') {
             let whole: Vec<u8> = left.drain(..=end).collect();
-            line(&whole)?;
+            if line(&whole)? {
+                return Ok(all);
+            }
         }
     }
-    line(&left)?;
+    let _ = line(&left)?;
     Ok(all)
+}
+
+/// Extracts newly completed actions from a partially streamed JSON buffer, handling renamed
+/// sorted schema keys (`order::back`) and pixel-coordinate models (`px::to_grid`).
+pub fn extract_stream_delta_actions(
+    partial_raw: &str,
+    sorted: bool,
+    pixels: bool,
+    img_size: (u32, u32),
+    already_emitted: usize,
+) -> Vec<Action> {
+    let unrenamed = if sorted {
+        crate::order::back(partial_raw)
+    } else {
+        partial_raw.to_string()
+    };
+    let grid_json = if pixels {
+        crate::px::to_grid(&unrenamed, img_size)
+    } else {
+        unrenamed
+    };
+    let norm_size = if pixels { (0, 0) } else { img_size };
+    crate::llama_rt::extract_streaming_actions(&grid_json, already_emitted)
+        .into_iter()
+        .map(|a| normalize_action_coords(a, norm_size))
+        .collect()
 }
 
 /// What stands in "speak" of an answer that is not finished yet.
@@ -428,6 +459,43 @@ impl OllamaClient {
         img_size: (u32, u32),
         kv_cache_tokens: u32,
     ) -> Result<(ModelResponse, u128)> {
+        let (mr, ms, _) = self
+            .step_stream(
+                model,
+                mode,
+                lang,
+                goal,
+                memory_ctx,
+                current_substep,
+                recent_history,
+                screenshots_b64,
+                cursor_norm,
+                stuck_warning,
+                img_size,
+                kv_cache_tokens,
+                None,
+            )
+            .await?;
+        Ok((mr, ms))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn step_stream(
+        &self,
+        model: &str,
+        mode: AgentMode,
+        lang: Language,
+        goal: &str,
+        memory_ctx: &str,
+        current_substep: Option<&str>,
+        recent_history: &[String],
+        screenshots_b64: &[String],
+        cursor_norm: (i32, i32),
+        stuck_warning: Option<&str>,
+        img_size: (u32, u32),
+        kv_cache_tokens: u32,
+        early_tx: Option<&tokio::sync::mpsc::UnboundedSender<Action>>,
+    ) -> Result<(ModelResponse, u128, usize)> {
         let start = Instant::now();
         let style = detect_model_style(model);
         let pixels = mode != AgentMode::Ask && crate::px::answers_in_pixels(model) && img_size.0 > 0;
@@ -460,7 +528,7 @@ impl OllamaClient {
                     let raw = json!({ "thought": what, "done": true, "actions": [{ "type": "click", "x": x, "y": y }] }).to_string();
                     let mut parsed = parse_model_response(&raw)?;
                     parsed.raw_json = raw;
-                    return Ok((parsed, start.elapsed().as_millis()));
+                    return Ok((parsed, start.elapsed().as_millis(), 0));
                 }
             }
         }
@@ -676,14 +744,90 @@ finished(content='')\n\
             }
         };
 
-        // An answer that will be read out: the voice starts on it while the rest is written
-        let aloud = if mode == AgentMode::Ask && style == ModelStyle::Json { crate::voice::take_watch() } else { None };
-        let mut payload = payload;
-        payload["stream"] = json!(aloud.is_some());
-        let mut raw_json = if let Some(mut aloud) = aloud {
-            written(self.post_chat(payload).await?, |all| aloud.read(&spoken_so_far(all))).await?
+        // An answer that will be read out, or Desktop/Game JSON steps with early action streaming.
+        let mut aloud = if mode == AgentMode::Ask && style == ModelStyle::Json {
+            crate::voice::take_watch()
         } else {
-            self.post_form(payload).await?["message"]["content"].as_str().unwrap_or_default().to_string()
+            None
+        };
+        let want_action_stream =
+            early_tx.is_some() && style == ModelStyle::Json && mode != AgentMode::Ask;
+        let payload = payload;
+        let mut emitted_count = 0usize;
+        let mut raw_json = if aloud.is_some() || want_action_stream {
+            let mut sorted = payload["format"].is_object() && crate::order::is_sorted(model);
+            let mut attempt = 0u8;
+            loop {
+                attempt += 1;
+                let mut now = payload.clone();
+                if sorted {
+                    crate::order::prepare(&mut now);
+                }
+                now["stream"] = json!(true);
+                let mut checked_first_key = false;
+                let mut retry_sorted = false;
+                let streamed = written(self.post_chat(now).await?, |all| {
+                    if !sorted
+                        && attempt == 1
+                        && payload["format"].is_object()
+                        && !checked_first_key
+                        && all.contains(':')
+                    {
+                        checked_first_key = true;
+                        if crate::order::came_sorted(&payload["format"], all) {
+                            retry_sorted = true;
+                            return false;
+                        }
+                    }
+                    if !sorted && payload["format"].is_object() && !checked_first_key {
+                        return true;
+                    }
+                    if let Some(a) = aloud.as_mut() {
+                        let text = if sorted {
+                            crate::order::back(all)
+                        } else {
+                            all.to_string()
+                        };
+                        a.read(&spoken_so_far(&text));
+                    }
+                    if want_action_stream {
+                        if let Some(tx) = early_tx {
+                            let newly = extract_stream_delta_actions(
+                                all,
+                                sorted,
+                                pixels,
+                                img_size,
+                                emitted_count,
+                            );
+                            for act in newly {
+                                let _ = tx.send(act);
+                                emitted_count += 1;
+                            }
+                        }
+                    }
+                    true
+                })
+                .await?;
+                if retry_sorted {
+                    tracing::info!("{model}: the fields of a form come sorted by name, streaming again with other names");
+                    crate::order::note_sorted(model);
+                    sorted = true;
+                    emitted_count = 0;
+                    continue;
+                }
+                break if sorted {
+                    crate::order::back(&streamed)
+                } else {
+                    streamed
+                };
+            }
+        } else {
+            let mut non_stream = payload;
+            non_stream["stream"] = json!(false);
+            self.post_form(non_stream).await?["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
         };
         // From here on every position is on the grid, whatever its size
         let img_size = if pixels {
@@ -738,7 +882,7 @@ finished(content='')\n\
             }
         };
         parsed.raw_json = raw_json;
-        Ok((parsed, start.elapsed().as_millis()))
+        Ok((parsed, start.elapsed().as_millis(), emitted_count))
     }
 
     /// The model takes in the picture before there is a question about it. Ollama keeps that, even over a translation in
@@ -928,7 +1072,7 @@ finished(content='')\n\
                 "repeat_penalty": if form.is_some() { 1.0 } else { 1.05 },
                 "num_ctx": num_ctx,
                 // A drawing with all its parts is much longer than a command: cut off it was no JSON at all
-                "num_predict": if form.is_some_and(|f| !f["properties"]["parts"].is_null()) { 1000 } else if form.is_some_and(|f| !f["properties"]["how"].is_null()) { 500 } else if form.is_some() { 160 } else { 400 }
+                "num_predict": if form.is_some_and(|f| !f["properties"]["parts"].is_null()) { 1000 } else if form.is_some_and(|f| !f["properties"]["things"].is_null()) { 700 } else if form.is_some_and(|f| !f["properties"]["how"].is_null()) { 500 } else if form.is_some() { 160 } else { 400 }
             },
             "messages": messages
         });
@@ -946,7 +1090,7 @@ finished(content='')\n\
         let aloud = if form.is_none() { crate::voice::take_watch() } else { None };
         body["stream"] = json!(aloud.is_some());
         if let Some(mut aloud) = aloud {
-            return Ok(written(self.post_chat(body).await?, |all| aloud.read(all)).await?.trim().to_string());
+            return Ok(written(self.post_chat(body).await?, |all| { aloud.read(all); true }).await?.trim().to_string());
         }
         let v = self.post_form(body).await?;
         Ok(v["message"]["content"].as_str().unwrap_or_default().trim().to_string())
@@ -2691,5 +2835,26 @@ mod tests {
         let s2 = r#"{"thought":"open","speak":"","done":false,"actions":[{"type":"double_tap","x":500,"y":500}]}"#;
         let r2 = parse_model_response_with_size(s2, (1280, 720)).unwrap();
         assert_eq!(r2.actions[0].summary(), "double_click(500,500)");
+    }
+
+    #[test]
+    fn streaming_actions_respect_sorted_forms_and_pixels() {
+        // Mid-stream sorted-keys response from a pixel-coordinate model (1280x720)
+        let partial_sorted = r#"{"a_thought":"click save","b_speak":"ok","g_actions":[{"a_type":"click","x":640,"y":360},{"a_type":"ty"#;
+        let a1 = extract_stream_delta_actions(partial_sorted, true, true, (1280, 720), 0);
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a1[0].summary(), "click(500,500)");
+
+        // Once the second action closes, only the new action is emitted
+        let partial_sorted_2 = r#"{"a_thought":"click save","b_speak":"ok","g_actions":[{"a_type":"click","x":640,"y":360},{"a_type":"type_text","text":"hello"}]}"#;
+        let a2 = extract_stream_delta_actions(partial_sorted_2, true, true, (1280, 720), 1);
+        assert_eq!(a2.len(), 1);
+        assert_eq!(a2[0].summary(), "type(\"hello\")");
+
+        // Standard normalized 0..1000 stream
+        let partial_norm = r#"{"thought":"ok","actions":[{"type":"click","x":250,"y":750},{"type":"scr"#;
+        let a3 = extract_stream_delta_actions(partial_norm, false, false, (1280, 720), 0);
+        assert_eq!(a3.len(), 1);
+        assert_eq!(a3[0].summary(), "click(250,750)");
     }
 }

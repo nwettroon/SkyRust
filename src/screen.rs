@@ -9,17 +9,34 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::POINT;
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ, SRCCOPY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, SM_CXSCREEN, SM_CYSCREEN,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 #[derive(Debug, Clone)]
@@ -38,8 +55,10 @@ pub struct CapturedFrame {
     pub signature: Vec<u8>,
     /// When the pixels were read (not when encoding finished).
     pub captured_at: Instant,
-    /// The part of the screen it shows, `None` for all of it.
+    /// The part of the screen it shows, `None` for all of the active monitor.
     pub view: Option<[i32; 4]>,
+    /// The monitor rectangle `[left, top, right, bottom]` in virtual desktop pixels.
+    pub monitor: [i32; 4],
 }
 
 pub fn init_dpi_awareness() {
@@ -48,12 +67,128 @@ pub fn init_dpi_awareness() {
     }
 }
 
-pub fn screen_size() -> (i32, i32) {
+pub fn monitor_of_window(hwnd: HWND) -> Option<[i32; 4]> {
+    if hwnd.is_invalid() {
+        return None;
+    }
     unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        (r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
+    }
+}
+
+pub fn monitor_of_point(px: i32, py: i32) -> Option<[i32; 4]> {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return None;
+        }
+        let r = info.rcMonitor;
+        (r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
+    }
+}
+
+fn monitor_containing_rect(rect: [i32; 4]) -> [i32; 4] {
+    let cx = rect[0] + (rect[2] - rect[0]) / 2;
+    let cy = rect[1] + (rect[3] - rect[1]) / 2;
+    monitor_of_point(cx, cy).unwrap_or_else(active_monitor_rect)
+}
+
+/// Active monitor bounds `[left, top, right, bottom]` in virtual screen pixels.
+/// Prefers the locked `only` window, then the foreground window (excluding SkyRust itself),
+/// then the monitor under the mouse cursor, then the primary monitor.
+pub fn active_monitor_rect() -> [i32; 4] {
+    if let Some(h) = crate::only::window() {
+        if let Some(r) = monitor_of_window(HWND(h as *mut _)) {
+            return r;
+        }
+    }
+    unsafe {
+        let front = GetForegroundWindow();
+        if !front.is_invalid() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(front, Some(&mut pid));
+            if pid != 0 && pid != std::process::id() {
+                if let Some(r) = monitor_of_window(front) {
+                    return r;
+                }
+            }
+        }
+        let (cx, cy) = cursor_pos();
+        if let Some(r) = monitor_of_point(cx, cy) {
+            return r;
+        }
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            let r = info.rcMonitor;
+            if r.right > r.left && r.bottom > r.top {
+                return [r.left, r.top, r.right, r.bottom];
+            }
+        }
         let w = GetSystemMetrics(SM_CXSCREEN).max(1);
         let h = GetSystemMetrics(SM_CYSCREEN).max(1);
-        (w, h)
+        [0, 0, w, h]
     }
+}
+
+/// Entire virtual desktop bounds `[left, top, right, bottom]` spanning all connected monitors.
+pub fn virtual_screen_rect() -> [i32; 4] {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw > 0 && vh > 0 {
+            [vx, vy, vx + vw, vy + vh]
+        } else {
+            active_monitor_rect()
+        }
+    }
+}
+
+pub fn px_to_norm_in(px: i32, py: i32, mon: [i32; 4]) -> (i32, i32) {
+    let mw = (mon[2] - mon[0]).max(1) as f64;
+    let mh = (mon[3] - mon[1]).max(1) as f64;
+    let xn = (((px - mon[0]) as f64 * 1000.0) / mw).round() as i32;
+    let yn = (((py - mon[1]) as f64 * 1000.0) / mh).round() as i32;
+    (xn.clamp(0, 1000), yn.clamp(0, 1000))
+}
+
+pub fn norm_to_px_in(xn: i32, yn: i32, mon: [i32; 4]) -> (i32, i32) {
+    let mw = (mon[2] - mon[0]).max(1) as i64;
+    let mh = (mon[3] - mon[1]).max(1) as i64;
+    let px = mon[0] + ((xn.clamp(0, 1000) as i64 * mw) / 1000) as i32;
+    let py = mon[1] + ((yn.clamp(0, 1000) as i64 * mh) / 1000) as i32;
+    (px.clamp(mon[0], mon[2] - 1), py.clamp(mon[1], mon[3] - 1))
+}
+
+pub fn px_to_norm(px: i32, py: i32) -> (i32, i32) {
+    px_to_norm_in(px, py, active_monitor_rect())
+}
+
+pub fn norm_to_px(xn: i32, yn: i32) -> (i32, i32) {
+    norm_to_px_in(xn, yn, active_monitor_rect())
+}
+
+pub fn screen_size() -> (i32, i32) {
+    let r = active_monitor_rect();
+    ((r[2] - r[0]).max(1), (r[3] - r[1]).max(1))
 }
 
 pub fn cursor_pos() -> (i32, i32) {
@@ -133,59 +268,326 @@ pub fn capture_jpeg_with_grid(
     capture_view(target_w, target_h, quality, draw_cursor, draw_grid, crate::games::view())
 }
 
+struct SpanTable {
+    starts: Vec<usize>,
+    offsets: Vec<usize>,
+    weights: Vec<u32>,
+}
+
+impl SpanTable {
+    fn build(from: usize, to: usize) -> Self {
+        let mut starts = Vec::with_capacity(to);
+        let mut offsets = Vec::with_capacity(to + 1);
+        let mut weights = Vec::with_capacity(to * 3);
+        offsets.push(0);
+        for d in 0..to {
+            let (a, b) = (d * from, (d + 1) * from);
+            let first = a / to;
+            let last = (b - 1) / to;
+            starts.push(first);
+            for p in first..=last {
+                weights.push((b.min((p + 1) * to) - a.max(p * to)) as u32);
+            }
+            offsets.push(weights.len());
+        }
+        Self { starts, offsets, weights }
+    }
+
+    #[inline]
+    fn row(&self, d: usize) -> (usize, &[u32]) {
+        (self.starts[d], &self.weights[self.offsets[d]..self.offsets[d + 1]])
+    }
+}
+
 /// 2560 to 1600: every pixel counts by how much of it falls in. Leaving pixels out made thin lines vanish,
-/// even the "minimize" sign of a window.
+/// even the "minimize" sign of a window. Implemented as a cache-friendly separable 2-pass filter with
+/// bit-exact integer parity vs the 2D box area average.
 fn shrink(bgra: &[u8], (sw_u, sh_u): (usize, usize), (tw, th): (usize, usize), rgb_out: &mut [u8]) {
-    let spans = |from: usize, to: usize| -> Vec<(usize, Vec<u32>)> {
-        (0..to)
-            .map(|d| {
-                // In parts of 1/to of a pixel, so whole numbers are enough
-                let (a, b) = (d * from, (d + 1) * from);
-                let first = a / to;
-                let last = (b - 1) / to;
-                (first, (first..=last).map(|p| (b.min((p + 1) * to) - a.max(p * to)) as u32).collect())
-            })
-            .collect()
-    };
-    let (xs, ys) = (spans(sw_u, tw), spans(sh_u, th));
+    let xs = SpanTable::build(sw_u, tw);
+    let ys = SpanTable::build(sh_u, th);
     let all = (sw_u * sh_u) as u64;
-    for (dy, (y0, wys)) in ys.iter().enumerate() {
-        for (dx, (x0, wxs)) in xs.iter().enumerate() {
+    let half = all / 2;
+    let mut row_acc = vec![[0u32; 3]; sw_u];
+    let stride = sw_u * 4;
+    for dy in 0..th {
+        row_acc.fill([0, 0, 0]);
+        let (y0, wys) = ys.row(dy);
+        for (j, &wy) in wys.iter().enumerate() {
+            let at = (y0 + j) * stride;
+            for (px, acc) in bgra[at..at + stride].chunks_exact(4).zip(row_acc.iter_mut()) {
+                acc[0] += px[2] as u32 * wy;
+                acc[1] += px[1] as u32 * wy;
+                acc[2] += px[0] as u32 * wy;
+            }
+        }
+        let dst_row = dy * tw * 3;
+        for dx in 0..tw {
+            let (x0, wxs) = xs.row(dx);
             let mut sum = [0u64; 3];
-            for (j, wy) in wys.iter().enumerate() {
-                let at = ((y0 + j) * sw_u + x0) * 4;
-                for (px, wx) in bgra[at..].chunks_exact(4).zip(wxs) {
-                    let w = (wy * wx) as u64;
-                    sum[0] += px[2] as u64 * w;
-                    sum[1] += px[1] as u64 * w;
-                    sum[2] += px[0] as u64 * w;
+            for (i, &wx) in wxs.iter().enumerate() {
+                let w = wx as u64;
+                let acc = row_acc[x0 + i];
+                sum[0] += acc[0] as u64 * w;
+                sum[1] += acc[1] as u64 * w;
+                sum[2] += acc[2] as u64 * w;
+            }
+            let di = dst_row + dx * 3;
+            rgb_out[di] = ((sum[0] + half) / all) as u8;
+            rgb_out[di + 1] = ((sum[1] + half) / all) as u8;
+            rgb_out[di + 2] = ((sum[2] + half) / all) as u8;
+        }
+    }
+}
+
+struct FrameReleaseGuard<'a>(&'a IDXGIOutputDuplication);
+impl Drop for FrameReleaseGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ReleaseFrame();
+        }
+    }
+}
+
+struct MapGuard<'a> {
+    ctx: &'a ID3D11DeviceContext,
+    tex: &'a ID3D11Texture2D,
+}
+impl Drop for MapGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.ctx.Unmap(self.tex, 0);
+        }
+    }
+}
+
+struct DxgiCapturer {
+    monitor: [i32; 4],
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    dupl: IDXGIOutputDuplication,
+    staging: Option<(u32, u32, ID3D11Texture2D)>,
+    last_bgra: Vec<u8>,
+}
+
+// SAFETY: DxgiCapturer is only ever accessed while holding the DXGI_CAP Mutex,
+// and D3D11 immediate context calls are serialized by that Mutex.
+unsafe impl Send for DxgiCapturer {}
+
+static DXGI_CAP: Mutex<Option<DxgiCapturer>> = Mutex::new(None);
+
+impl DxgiCapturer {
+    fn init_for(target: [i32; 4]) -> Option<Self> {
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut ai = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(ai) {
+                ai += 1;
+                let mut oi = 0u32;
+                while let Ok(output) = adapter.EnumOutputs(oi) {
+                    oi += 1;
+                    let Ok(desc) = output.GetDesc() else { continue };
+                    let r: RECT = desc.DesktopCoordinates;
+                    let coords = [r.left, r.top, r.right, r.bottom];
+                    if coords != target || desc.Rotation != DXGI_MODE_ROTATION_IDENTITY {
+                        continue;
+                    }
+                    let mut device: Option<ID3D11Device> = None;
+                    let mut context: Option<ID3D11DeviceContext> = None;
+                    let ok = D3D11CreateDevice(
+                        &adapter,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        None,
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    );
+                    if ok.is_err() {
+                        return None;
+                    }
+                    let (device, context) = (device?, context?);
+                    let output1: IDXGIOutput1 = output.cast().ok()?;
+                    let dupl = output1.DuplicateOutput(&device).ok()?;
+                    return Some(Self {
+                        monitor: target,
+                        device,
+                        context,
+                        dupl,
+                        staging: None,
+                        last_bgra: Vec::new(),
+                    });
                 }
             }
-            let di = (dy * tw + dx) * 3;
-            for c in 0..3 {
-                rgb_out[di + c] = ((sum[c] + all / 2) / all) as u8;
+            None
+        }
+    }
+
+    fn ensure_staging(&mut self, w: u32, h: u32) -> Option<ID3D11Texture2D> {
+        if let Some((sw, sh, ref tex)) = self.staging {
+            if sw == w && sh == h {
+                return Some(tex.clone());
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe {
+            self.device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+        }
+        let tex = tex?;
+        self.staging = Some((w, h, tex.clone()));
+        Some(tex)
+    }
+
+    /// Returns `Ok(true)` if `last_bgra` holds a fresh/valid desktop image, `Ok(false)` if we
+    /// timed out on the very first static frame (keep capturer alive and let GDI seed it),
+    /// or `Err(())` on access lost / unsupported format (caller resets capturer).
+    fn update_frame(&mut self) -> std::result::Result<bool, ()> {
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        let timeout_ms = if self.last_bgra.is_empty() { 35 } else { 0 };
+        let res = unsafe {
+            self.dupl
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+        };
+        match res {
+            Ok(()) => {
+                let dupl_guard_ref = self.dupl.clone();
+                let _release = FrameReleaseGuard(&dupl_guard_ref);
+                // Nothing was drawn since: right after the start the picture that comes with it is black
+                if frame_info.LastPresentTime == 0 {
+                    return Ok(!self.last_bgra.is_empty());
+                }
+                let Some(res) = resource else {
+                    return if self.last_bgra.is_empty() { Ok(false) } else { Ok(true) };
+                };
+                let gpu_tex: ID3D11Texture2D = res.cast().map_err(|_| ())?;
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { gpu_tex.GetDesc(&mut desc) };
+                let mw = (self.monitor[2] - self.monitor[0]).max(1) as u32;
+                let mh = (self.monitor[3] - self.monitor[1]).max(1) as u32;
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width != mw || desc.Height != mh {
+                    return Err(());
+                }
+                let staging = self.ensure_staging(mw, mh).ok_or(())?;
+                unsafe { self.context.CopyResource(&staging, &gpu_tex) };
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    self.context
+                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(|_| ())?;
+                }
+                if mapped.pData.is_null() {
+                    unsafe { self.context.Unmap(&staging, 0) };
+                    return Err(());
+                }
+                let _unmap = MapGuard { ctx: &self.context, tex: &staging };
+                let row_bytes = (mw as usize) * 4;
+                let pitch = mapped.RowPitch as usize;
+                let total = row_bytes * (mh as usize);
+                if self.last_bgra.len() != total {
+                    self.last_bgra.resize(total, 0);
+                }
+                let src = mapped.pData as *const u8;
+                unsafe {
+                    if pitch == row_bytes {
+                        std::ptr::copy_nonoverlapping(src, self.last_bgra.as_mut_ptr(), total);
+                    } else {
+                        for y in 0..mh as usize {
+                            std::ptr::copy_nonoverlapping(
+                                src.add(y * pitch),
+                                self.last_bgra.as_mut_ptr().add(y * row_bytes),
+                                row_bytes,
+                            );
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                Ok(!self.last_bgra.is_empty())
+            }
+            Err(_) => Err(()),
+        }
+    }
+
+    fn extract(&self, left: i32, top: i32, sw: i32, sh: i32) -> Vec<u8> {
+        let [ml, mt, mr, mb] = self.monitor;
+        let mw = (mr - ml) as usize;
+        let mh = (mb - mt) as usize;
+        let (sw_u, sh_u) = (sw as usize, sh as usize);
+        if left == ml && top == mt && sw_u == mw && sh_u == mh {
+            return self.last_bgra.clone();
+        }
+        let ox = (left - ml).max(0) as usize;
+        let oy = (top - mt).max(0) as usize;
+        let mut out = vec![0u8; sw_u * sh_u * 4];
+        let row_bytes = sw_u * 4;
+        let src_stride = mw * 4;
+        for y in 0..sh_u {
+            let s0 = (oy + y) * src_stride + ox * 4;
+            let d0 = y * row_bytes;
+            out[d0..d0 + row_bytes].copy_from_slice(&self.last_bgra[s0..s0 + row_bytes]);
+        }
+        out
+    }
+}
+
+fn try_capture_dxgi(left: i32, top: i32, sw: i32, sh: i32, mon: [i32; 4]) -> Option<Vec<u8>> {
+    if std::env::var_os("SKYRUST_DISABLE_DXGI").is_some() {
+        return None;
+    }
+    let [ml, mt, mr, mb] = mon;
+    if left < ml || top < mt || left + sw > mr || top + sh > mb {
+        return None;
+    }
+    let mut guard = DXGI_CAP.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|c| c.monitor != mon) {
+        *guard = None;
+    }
+    if guard.is_none() {
+        *guard = DxgiCapturer::init_for(mon);
+    }
+    let cap = guard.as_mut()?;
+    match cap.update_frame() {
+        Ok(true) => Some(cap.extract(left, top, sw, sh)),
+        Ok(false) => None,
+        Err(()) => {
+            *guard = None;
+            None
+        }
+    }
+}
+
+fn seed_dxgi_cache(mon: [i32; 4], bgra: &[u8]) {
+    if let Ok(mut guard) = DXGI_CAP.try_lock() {
+        if let Some(cap) = guard.as_mut() {
+            if cap.monitor == mon && cap.last_bgra.is_empty() {
+                let expected = ((mon[2] - mon[0]).max(0) as usize)
+                    * ((mon[3] - mon[1]).max(0) as usize)
+                    * 4;
+                if bgra.len() == expected {
+                    cap.last_bgra = bgra.to_vec();
+                }
             }
         }
     }
 }
 
-fn capture_view(
-    target_w: u32,
-    target_h: u32,
-    quality: u8,
-    draw_cursor: bool,
-    draw_grid: bool,
-    view: Option<[i32; 4]>,
-) -> Result<CapturedFrame> {
-    let start = Instant::now();
-    let (all_w, all_h) = screen_size();
-    let v = view.unwrap_or([0, 0, all_w, all_h]);
-    let (left, top) = (v[0].clamp(0, all_w - 2), v[1].clamp(0, all_h - 2));
-    let (sw, sh) = ((v[2].min(all_w) - left).max(2), (v[3].min(all_h) - top).max(2));
-    let (cx, cy) = cursor_pos();
-    let (cx, cy) = (cx - left, cy - top);
-
-    let mut bgra = unsafe {
+fn capture_gdi_bgra(left: i32, top: i32, sw: i32, sh: i32) -> Result<Vec<u8>> {
+    unsafe {
         let hdc_screen = ScreenDcGuard(GetDC(None));
         if hdc_screen.0.is_invalid() {
             return Err(anyhow!("GetDC(None) failed"));
@@ -233,7 +635,44 @@ fn capture_view(
         if lines == 0 {
             return Err(anyhow!("GetDIBits returned 0 lines"));
         }
-        buf
+        Ok(buf)
+    }
+}
+
+fn capture_view(
+    target_w: u32,
+    target_h: u32,
+    quality: u8,
+    draw_cursor: bool,
+    draw_grid: bool,
+    view: Option<[i32; 4]>,
+) -> Result<CapturedFrame> {
+    let start = Instant::now();
+    let mon = match view {
+        Some(v) => monitor_containing_rect(v),
+        None => active_monitor_rect(),
+    };
+    let (left, top, sw, sh) = match view {
+        None => (mon[0], mon[1], (mon[2] - mon[0]).max(2), (mon[3] - mon[1]).max(2)),
+        Some(v) => {
+            let virt = virtual_screen_rect();
+            let l = v[0].clamp(virt[0], virt[2] - 2);
+            let t = v[1].clamp(virt[1], virt[3] - 2);
+            (l, t, (v[2].min(virt[2]) - l).max(2), (v[3].min(virt[3]) - t).max(2))
+        }
+    };
+    let (cx, cy) = cursor_pos();
+    let (cx, cy) = (cx - left, cy - top);
+
+    let mut bgra = match try_capture_dxgi(left, top, sw, sh, mon) {
+        Some(b) => b,
+        None => {
+            let b = capture_gdi_bgra(left, top, sw, sh)?;
+            if view.is_none() {
+                seed_dxgi_cache(mon, &b);
+            }
+            b
+        }
     };
 
     crate::only::cover(&mut bgra, (left, top), (sw, sh));
@@ -336,19 +775,28 @@ fn capture_view(
         signature,
         captured_at: start,
         view,
+        monitor: mon,
     })
 }
 
-/// Cuts these rectangles (screen pixels) out of one sharp screenshot, as base64 JPEGs.
+/// Cuts these rectangles (virtual screen pixels) out of one sharp screenshot, as base64 JPEGs.
 pub fn capture_parts(rects: &[[i32; 4]], max_width: u32) -> Result<Vec<String>> {
-    let (sw, sh) = screen_size();
-    let full = capture_view(sw as u32, sh as u32, 92, false, false, None)?;
+    let mon = rects
+        .first()
+        .map(|r| monitor_containing_rect(*r))
+        .unwrap_or_else(active_monitor_rect);
+    let sw = (mon[2] - mon[0]).max(2);
+    let sh = (mon[3] - mon[1]).max(2);
+    let full = capture_view(sw as u32, sh as u32, 92, false, false, Some(mon))?;
     let img = image::load_from_memory(&full.jpeg_bytes)?.to_rgb8();
     let mut out = Vec::with_capacity(rects.len());
     for r in rects {
-        let (x0, y0) = (r[0].clamp(0, sw - 2) as u32, r[1].clamp(0, sh - 2) as u32);
-        let w = (r[2].clamp(0, sw) as u32).saturating_sub(x0).max(2);
-        let h = (r[3].clamp(0, sh) as u32).saturating_sub(y0).max(2);
+        let (x0, y0) = (
+            (r[0] - mon[0]).clamp(0, sw - 2) as u32,
+            (r[1] - mon[1]).clamp(0, sh - 2) as u32,
+        );
+        let w = ((r[2] - mon[0]).clamp(0, sw) as u32).saturating_sub(x0).max(2);
+        let h = ((r[3] - mon[1]).clamp(0, sh) as u32).saturating_sub(y0).max(2);
         let mut part = image::imageops::crop_imm(&img, x0, y0, w, h).to_image();
         if w > max_width {
             let th = (h * max_width / w).max(1);
@@ -359,6 +807,35 @@ pub fn capture_parts(rects: &[[i32; 4]], max_width: u32) -> Result<Vec<String>> 
         out.push(BASE64.encode(&bytes));
     }
     Ok(out)
+}
+
+/// Captures a sharp crop around `(px, py)` (virtual screen pixels) with a subtle red crosshair at the
+/// missed click point so a VLM can inspect icons/buttons closely during zoom refinement.
+pub fn capture_zoom_crop(
+    px: i32,
+    py: i32,
+    crop_w: i32,
+    crop_h: i32,
+) -> Result<(String, [i32; 4], [i32; 4])> {
+    let mon = monitor_of_point(px, py).unwrap_or_else(active_monitor_rect);
+    let cw = crop_w.clamp(120, (mon[2] - mon[0]).max(120));
+    let ch = crop_h.clamp(100, (mon[3] - mon[1]).max(100));
+    let x0 = (px - cw / 2).clamp(mon[0], (mon[2] - cw).max(mon[0]));
+    let y0 = (py - ch / 2).clamp(mon[1], (mon[3] - ch).max(mon[1]));
+    let crop = [x0, y0, (x0 + cw).min(mon[2]), (y0 + ch).min(mon[3])];
+    let frame = capture_view(
+        (crop[2] - crop[0]).max(2) as u32,
+        (crop[3] - crop[1]).max(2) as u32,
+        92,
+        false,
+        false,
+        Some(crop),
+    )?;
+    let mut img = image::load_from_memory(&frame.jpeg_bytes)?.to_rgb8();
+    draw_crosshair(&mut img, (px - crop[0]).clamp(0, cw - 1), (py - crop[1]).clamp(0, ch - 1), 10);
+    let mut bytes = Vec::with_capacity(32 * 1024);
+    JpegEncoder::new_with_quality(Cursor::new(&mut bytes), 90).encode_image(&img)?;
+    Ok((BASE64.encode(&bytes), crop, mon))
 }
 
 const SIG_W: usize = 64;
@@ -551,9 +1028,12 @@ impl LiveFrameBuffer {
     pub fn latest_fresh(&self, max_age_ms: u128, w: u32, h: u32) -> Option<CapturedFrame> {
         let guard = self.latest.lock().unwrap();
         let frame = guard.as_ref()?;
+        let cur_view = crate::games::view();
+        let mon_ok = cur_view.is_some() || frame.monitor == active_monitor_rect();
         if frame.target_w == w
             && frame.target_h == h
-            && frame.view == crate::games::view()
+            && frame.view == cur_view
+            && mon_ok
             && frame.captured_at.elapsed().as_millis() <= max_age_ms
         {
             Some(frame.clone())
@@ -573,9 +1053,16 @@ impl LiveFrameBuffer {
         h: u32,
     ) -> Vec<CapturedFrame> {
         let r = self.ring.lock().unwrap();
+        let cur_view = crate::games::view();
+        let cur_mon = active_monitor_rect();
         let matching: Vec<&CapturedFrame> = r
             .iter()
-            .filter(|f| f.target_w == w && f.target_h == h && f.view == crate::games::view())
+            .filter(|f| {
+                f.target_w == w
+                    && f.target_h == h
+                    && f.view == cur_view
+                    && (cur_view.is_some() || f.monitor == cur_mon)
+            })
             .collect();
         let ages: Vec<u128> = matching
             .iter()
@@ -741,6 +1228,52 @@ pub fn draw_click_marker(jpeg_bytes: &[u8], x_norm: i32, y_norm: i32) -> Option<
     Some(out)
 }
 
+/// Draws Set-of-Marks numbered outlines (`1..=rects.len()`) over unlabeled UIA icon controls
+/// mapped from virtual-screen coordinates into the screenshot image space.
+pub fn draw_som_marks(
+    jpeg_bytes: &[u8],
+    rects: &[[i32; 4]],
+    mon: [i32; 4],
+    quality: u8,
+) -> Option<(Vec<u8>, String)> {
+    if rects.is_empty() {
+        return None;
+    }
+    let mut img = image::load_from_memory(jpeg_bytes).ok()?.to_rgb8();
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let mw = (mon[2] - mon[0]).max(1) as i64;
+    let mh = (mon[3] - mon[1]).max(1) as i64;
+    let border = [255u8, 190u8, 40u8];
+
+    for (idx, r) in rects.iter().enumerate() {
+        let x0 = (((r[0] - mon[0]) as i64 * w as i64) / mw).clamp(0, (w - 1).max(0) as i64) as i32;
+        let y0 = (((r[1] - mon[1]) as i64 * h as i64) / mh).clamp(0, (h - 1).max(0) as i64) as i32;
+        let x1 = (((r[2] - mon[0]) as i64 * w as i64) / mw).clamp(0, (w - 1).max(0) as i64) as i32;
+        let y1 = (((r[3] - mon[1]) as i64 * h as i64) / mh).clamp(0, (h - 1).max(0) as i64) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        for px in x0..=x1 {
+            blend_pixel(&mut img, px, y0, border, 0.80);
+            blend_pixel(&mut img, px, y1, border, 0.80);
+        }
+        for py in y0..=y1 {
+            blend_pixel(&mut img, x0, py, border, 0.80);
+            blend_pixel(&mut img, x1, py, border, 0.80);
+        }
+        let bx = x0.clamp(2, (w - 28).max(2));
+        let by = if y0 >= 16 { y0 - 14 } else { (y1 + 2).min((h - 14).max(2)) };
+        draw_number_badge(&mut img, bx, by, (idx + 1) as u32);
+    }
+
+    let mut out = Vec::with_capacity(jpeg_bytes.len() + 4096);
+    let mut enc = JpegEncoder::new_with_quality(Cursor::new(&mut out), quality.clamp(50, 95));
+    enc.encode_image(&img).ok()?;
+    let b64 = BASE64.encode(&out);
+    Some((out, b64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +1335,110 @@ mod tests {
             let p = img.get_pixel((500 * w) / 1000, h / 2);
             assert!(p[2] > 20, "expected cyan tint on grid line for {w}x{h}");
         }
+    }
+
+    fn shrink_reference(bgra: &[u8], (sw_u, sh_u): (usize, usize), (tw, th): (usize, usize)) -> Vec<u8> {
+        let spans = |from: usize, to: usize| -> Vec<(usize, Vec<u32>)> {
+            (0..to)
+                .map(|d| {
+                    let (a, b) = (d * from, (d + 1) * from);
+                    let first = a / to;
+                    let last = (b - 1) / to;
+                    (first, (first..=last).map(|p| (b.min((p + 1) * to) - a.max(p * to)) as u32).collect())
+                })
+                .collect()
+        };
+        let (xs, ys) = (spans(sw_u, tw), spans(sh_u, th));
+        let all = (sw_u * sh_u) as u64;
+        let mut out = vec![0u8; tw * th * 3];
+        for (dy, (y0, wys)) in ys.iter().enumerate() {
+            for (dx, (x0, wxs)) in xs.iter().enumerate() {
+                let mut sum = [0u64; 3];
+                for (j, wy) in wys.iter().enumerate() {
+                    let at = ((y0 + j) * sw_u + x0) * 4;
+                    for (px, wx) in bgra[at..].chunks_exact(4).zip(wxs) {
+                        let w = (wy * wx) as u64;
+                        sum[0] += px[2] as u64 * w;
+                        sum[1] += px[1] as u64 * w;
+                        sum[2] += px[0] as u64 * w;
+                    }
+                }
+                let di = (dy * tw + dx) * 3;
+                for c in 0..3 {
+                    out[di + c] = ((sum[c] + all / 2) / all) as u8;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn separable_shrink_matches_reference_exact() {
+        for ((sw, sh), (tw, th)) in [
+            ((640usize, 360usize), (400usize, 225usize)),
+            ((253, 141), (117, 65)),
+            ((320, 180), (96, 54)),
+        ] {
+            let mut bgra = vec![0u8; sw * sh * 4];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let i = (y * sw + x) * 4;
+                    bgra[i] = ((x * 7 + y * 3) & 0xFF) as u8;
+                    bgra[i + 1] = ((x * 5 + y * 11) & 0xFF) as u8;
+                    bgra[i + 2] = ((x * 13 + y * 17) & 0xFF) as u8;
+                    bgra[i + 3] = 255;
+                }
+            }
+            let mut got = vec![0u8; tw * th * 3];
+            shrink(&bgra, (sw, sh), (tw, th), &mut got);
+            let want = shrink_reference(&bgra, (sw, sh), (tw, th));
+            assert_eq!(got, want, "mismatch at {sw}x{sh} -> {tw}x{th}");
+        }
+    }
+
+    #[test]
+    fn multi_monitor_px_norm_roundtrip() {
+        for mon in [
+            [0, 0, 2560, 1440],
+            [-1920, 0, 0, 1080],
+            [2560, -200, 4480, 880],
+        ] {
+            for (xn, yn) in [(0, 0), (500, 500), (250, 750), (990, 990)] {
+                let (px, py) = norm_to_px_in(xn, yn, mon);
+                assert!(px >= mon[0] && px < mon[2] && py >= mon[1] && py < mon[3]);
+                let (rx, ry) = px_to_norm_in(px, py, mon);
+                assert!((rx - xn).abs() <= 2 && (ry - yn).abs() <= 2, "{mon:?} ({xn},{yn}) -> ({px},{py}) -> ({rx},{ry})");
+            }
+        }
+    }
+
+    #[test]
+    fn som_marks_annotate_icons_cleanly() {
+        let base = RgbImage::from_pixel(640, 360, Rgb([20, 24, 32]));
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 85)
+            .encode_image(&base)
+            .unwrap();
+        let mon = [-1920, 0, 0, 1080];
+        let rects = [
+            [-1800, 60, -1720, 120],
+            [-1500, 60, -1420, 120],
+            [-200, 20, -120, 80],
+        ];
+        let (out_jpg, b64) = draw_som_marks(&jpeg, &rects, mon, 85).unwrap();
+        assert!(!b64.is_empty());
+        let after = image::load_from_memory(&out_jpg).unwrap().to_rgb8();
+        assert_eq!(after.dimensions(), (640, 360));
+        // Amber border at mapped first icon top edge must brighten the dark background
+        let p = after.get_pixel(40, 20);
+        assert!(p[0] > 40 && p[1] > 40, "expected SoM border tint, got {p:?}");
+    }
+
+    #[test]
+    fn dxgi_or_gdi_capture_succeeds() {
+        let f = capture_jpeg(320, 180, 75, false).unwrap();
+        assert_eq!((f.target_w, f.target_h), (320, 180));
+        assert!(!f.jpeg_bytes.is_empty() && !f.signature.is_empty());
+        assert!(f.monitor[2] > f.monitor[0] && f.monitor[3] > f.monitor[1]);
     }
 }

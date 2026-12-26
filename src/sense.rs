@@ -61,8 +61,21 @@ pub fn settle(said: &str, acts: &mut Vec<Act>) {
         *acts = vec![act("talk", "")];
         return;
     }
+    // "What animals do you see in the video?" wants an answer first. It was marked, or clicked on
+    if has(&["what", "describe", "read", "how", "وش", "ايش", "شنو", "اوصف", "اقرا", "كم"])
+        && !has(&["mark", "point", "circle", "highlight", "show", "where", "حدد", "علم", "اشر", "وريني", "ورني", "وين", "فين"])
+        && !crate::page::asks_which(said)
+    {
+        for a in acts.iter_mut().filter(|a| a.what == "point_out") {
+            *a = act("screen", "");
+        }
+    }
     // "What is under the video The Pedestrian" opened it
     let looks_only = ["what", "which", "who", "how", "if", "وش", "ايش"].contains(&first) && !has(&["open", "click", "press", "play", "want", "افتح", "اضغط", "شغل", "ابغي", "ابي"]);
+    // "What animals do you see in the video?" clicked on its title before it answered
+    if looks_only && acts.iter().any(|a| a.what == "screen") {
+        acts.retain(|a| a.what != "click");
+    }
     if looks_only && !acts.is_empty() && acts.iter().all(|a| a.what == "click") {
         let seen = has(&["see", "under", "video", "screen", "title", "page", "button", "picture", "next", "تشوف", "الشاشه", "الفيديو", "تحت"]);
         *acts = vec![act(if seen { "screen" } else { "talk" }, "")];
@@ -146,6 +159,8 @@ pub fn settle(said: &str, acts: &mut Vec<Act>) {
         match a.what.as_str() {
             "back" => a.what = "skip_back".into(),
             "forward" => a.what = "skip_forward".into(),
+            // "Skip five seconds" went back
+            "skip_back" if has(&["skip", "forward", "ahead", "تخطي", "تخط", "قدم"]) && !has(&["back", "rewind", "رجع", "ارجع", "ورا"]) => a.what = "skip_forward".into(),
             _ => {}
         }
     }

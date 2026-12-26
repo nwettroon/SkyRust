@@ -11,15 +11,25 @@ pub struct Spot {
     pub rect: [i32; 4],
 }
 
+#[allow(dead_code)]
 pub fn spots(items: &[UiItem], (w, h): (i32, i32)) -> Vec<Spot> {
-    let norm = |v: i32, max: i32| (v as f64 * 1000.0 / max.max(1) as f64).round() as i32;
+    spots_in(items, [0, 0, w, h])
+}
+
+pub fn spots_in(items: &[UiItem], mon: [i32; 4]) -> Vec<Spot> {
+    let norm = |v: i32, m0: i32, m1: i32| ((v - m0) as f64 * 1000.0 / (m1 - m0).max(1) as f64).round() as i32;
     items
         .iter()
         .filter(|i| !i.name.trim().is_empty())
         .map(|i| Spot {
             name: i.name.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| *c != '"').take(40).collect(),
             field: i.kind == ItemKind::Field,
-            rect: [norm(i.rect[0], w), norm(i.rect[1], h), norm(i.rect[2], w), norm(i.rect[3], h)],
+            rect: [
+                norm(i.rect[0], mon[0], mon[2]),
+                norm(i.rect[1], mon[1], mon[3]),
+                norm(i.rect[2], mon[0], mon[2]),
+                norm(i.rect[3], mon[1], mon[3]),
+            ],
         })
         .collect()
 }
@@ -111,5 +121,17 @@ mod tests {
         let t = [("a", "1"), ("b", "2"), ("c", " ")];
         assert_eq!(talk(t.iter().copied(), 2), "User: b\nYou: 2\nUser: c\nYou: (worked on the computer)");
         assert_eq!(talk([].into_iter(), 2), "");
+    }
+
+    #[test]
+    fn spots_on_negative_x_monitor_normalize_correctly() {
+        let item = UiItem {
+            name: "Save".into(),
+            url: String::new(),
+            kind: ItemKind::Control,
+            rect: [-1440, 270, -480, 540],
+        };
+        let s = spots_in(&[item], [-1920, 0, 0, 1080]);
+        assert_eq!(s[0].rect, [250, 250, 750, 500]);
     }
 }

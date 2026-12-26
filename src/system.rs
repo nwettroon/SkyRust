@@ -332,6 +332,58 @@ pub fn set_playing(on: bool) -> anyhow::Result<bool> {
     anyhow::bail!("the player did not react")
 }
 
+/// Moves what plays by so many seconds through Windows itself: exact, and the same for every player and site that
+/// lets Windows move it. Returns how far it really went; `None` when no player can be moved this way. Blocking.
+pub fn seek(secs: i32) -> Option<i32> {
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    };
+    const TICKS: f64 = 10_000_000.0;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    if cfg!(debug_assertions) && std::env::var_os("SKYRUST_DRY_RUN").is_some() {
+        return Some(secs);
+    }
+    let manager = Manager::RequestAsync().ok()?.get().ok()?;
+    let mut all: Vec<Session> = manager.GetCurrentSession().into_iter().collect();
+    all.extend(manager.GetSessions().ok()?);
+    let of = |s: &Session, exe: &str| s.SourceAppUserModelId().is_ok_and(|id| id.to_string().to_lowercase().contains(exe));
+    if let Some(exe) = crate::only::window().map(crate::uia::program_of) {
+        all.retain(|s| of(s, &exe));
+    }
+    let plays = |s: &Session| s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == Status::Playing);
+    // Second it stands at now: Windows keeps the one of the last change, and the time of it
+    let read = |s: &Session| -> Option<(f64, f64)> {
+        let l = s.GetTimelineProperties().ok()?;
+        let (at, end) = (l.Position().ok()?.Duration as f64 / TICKS, l.EndTime().ok()?.Duration as f64 / TICKS);
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64() + 11_644_473_600.0 - l.LastUpdatedTime().ok()?.UniversalTime as f64 / TICKS;
+        let rate = s.GetPlaybackInfo().and_then(|i| i.PlaybackRate()).and_then(|r| r.Value()).unwrap_or(1.0);
+        Some(((at + if plays(s) { since.max(0.0) * rate } else { 0.0 }).min(end), end))
+    };
+    let movable = |s: &Session| s.GetPlaybackInfo().and_then(|i| i.Controls()).and_then(|c| c.IsPlaybackPositionEnabled()).unwrap_or(false) && read(s).is_some_and(|t| t.1 > 1.0);
+    let front = crate::uia::front_window().map(|w| crate::uia::program_of(w.0)).filter(|e| !e.is_empty());
+    // The video in front before music in the background
+    all.sort_by_key(|s| (!front.as_ref().is_some_and(|e| of(s, e)), !plays(s)));
+    // The one that is meant cannot be moved: another one must not jump instead
+    let s = all.first().filter(|s| movable(s))?;
+    let (before, end) = read(s)?;
+    let started = std::time::Instant::now();
+    let to = (before + f64::from(secs)).clamp(0.0, (end - 0.5).max(0.0));
+    if !s.TryChangePlaybackPositionAsync((to * TICKS) as i64).ok()?.get().ok()? {
+        return None;
+    }
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let ran = if plays(s) { started.elapsed().as_secs_f64() } else { 0.0 };
+        if read(s).is_some_and(|(now, _)| (now - ran - to).abs() < 1.5) {
+            return Some((to - before).round() as i32);
+        }
+    }
+    None
+}
+
 pub fn open_page(uri: &str) -> bool {
     if !crate::only::may_leave() {
         return false;

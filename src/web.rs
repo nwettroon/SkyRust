@@ -605,6 +605,7 @@ async fn api_only(State(ctx): State<WebCtx>, Json(req): Json<OnlyReq>) -> Json<s
     if !crate::only::choose((req.window != 0).then_some(req.window)) {
         return Json(serde_json::json!({ "ok": false, "error": "هذا التطبيق انقفل. اختر غيره." }));
     }
+    ctx.state.invalidate_status_cache();
     let now = crate::only::name().map_or("الجهاز كامل".to_string(), |n| format!("«{}» بس", crate::agent::short_title(&n)));
     ctx.state.push_log("info", format!("🎯 أشتغل على {now}")).await;
     Json(serde_json::json!({ "ok": true }))
@@ -816,7 +817,10 @@ struct DeleteModelReq {
 
 async fn api_models_delete(State(ctx): State<WebCtx>, Json(req): Json<DeleteModelReq>) -> Json<serde_json::Value> {
     match ctx.state.delete_model(req.model).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true })),
+        Ok(()) => {
+            ctx.state.invalidate_status_cache();
+            Json(serde_json::json!({ "ok": true }))
+        }
         Err(e) => Json(serde_json::json!({ "ok": false, "error": format!("تعذر حذف الموديل: {e}") })),
     }
 }
@@ -1198,6 +1202,85 @@ pub async fn stop_at_once(state: &Arc<AppState>, wav: Vec<u8>) {
     }
 }
 
+/// Speculative pre-silence STT job keyed by `voice::current_vad_gen()`.
+struct SpeculativeJob {
+    gen: u64,
+    started: std::time::Instant,
+    rx: tokio::sync::watch::Receiver<Option<(String, u128)>>,
+}
+
+static SPEC_CACHE: std::sync::Mutex<Option<SpeculativeJob>> = std::sync::Mutex::new(None);
+
+fn matches_spec_gen(job_gen: u64, current_gen: u64, age: std::time::Duration) -> bool {
+    job_gen == current_gen && age < std::time::Duration::from_secs(6)
+}
+
+/// Runs speech-to-text eagerly at ~380ms of trailing silence so the result is ready
+/// (or nearly ready) by the time `vad_silence_ms` elapses. If the user resumes speaking,
+/// `voice::current_vad_gen()` advances and the cached job is ignored.
+pub async fn pretranscribe_speculative(state: Arc<AppState>, gen: u64, wav_16k: Vec<u8>) {
+    if state.running_flag.load(Ordering::Relaxed)
+        || state.llama_mode_flag.load(Ordering::Relaxed)
+        || crate::voice::current_vad_gen() != gen
+    {
+        return;
+    }
+    let hears = state.hear_language();
+    // Nemotron already streams English live while speaking.
+    if hears == "en" && crate::nemotron::is_on() && !crate::cohere::is_on() {
+        return;
+    }
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    *SPEC_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(SpeculativeJob {
+        gen,
+        started: std::time::Instant::now(),
+        rx,
+    });
+
+    let result = if crate::cohere::is_on() {
+        tokio::task::spawn_blocking(move || crate::cohere::hear(&wav_16k, hears != "en"))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+    } else if state.stt.health_check().await {
+        state
+            .stt
+            .transcribe_in(wav_16k, state.whisper_language())
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    if let Some((heard, ms)) = result {
+        if crate::voice::current_vad_gen() == gen {
+            let _ = tx.send(Some((heard, ms)));
+        }
+    }
+}
+
+async fn take_speculative_result(gen: u64) -> Option<(String, u128)> {
+    let mut rx = {
+        let mut guard = SPEC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let job = guard.take()?;
+        if !matches_spec_gen(job.gen, gen, job.started.elapsed()) {
+            return None;
+        }
+        job.rx
+    };
+    let wait_start = std::time::Instant::now();
+    if let Some((heard, _)) = rx.borrow().clone() {
+        return (!heard.trim().is_empty()).then_some((heard, wait_start.elapsed().as_millis()));
+    }
+    let changed = tokio::time::timeout(std::time::Duration::from_secs(15), rx.changed()).await;
+    if matches!(changed, Ok(Ok(()))) {
+        if let Some((heard, _)) = rx.borrow().clone() {
+            return (!heard.trim().is_empty()).then_some((heard, wait_start.elapsed().as_millis()));
+        }
+    }
+    None
+}
+
 pub async fn process_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) {
     hear_voice_wav(state.clone(), wav_16k, from_vad).await;
     // Whatever it was, it is decided now: a voice that still waits may go on
@@ -1260,6 +1343,14 @@ async fn hear_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) 
     }
     let lang = state.language().await;
     let hears = state.hear_language();
+    // Reuse speculative pre-silence transcription if it matches this exact utterance generation.
+    if from_vad {
+        let cur_gen = crate::voice::current_vad_gen();
+        if let Some((heard, wait_ms)) = take_speculative_result(cur_gen).await {
+            act_on_heard(state, heard, wait_ms, from_vad, during_long).await;
+            return;
+        }
+    }
     if crate::cohere::is_on() {
         let sound = wav_16k.clone();
         // Told that it is Arabic it also writes the English words in between; the other way round it does not
@@ -1360,6 +1451,13 @@ async fn act_on_heard(state: Arc<AppState>, heard: String, stt_ms: u128, from_va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speculative_gen_invalidates_when_speech_resumes() {
+        assert!(matches_spec_gen(7, 7, std::time::Duration::from_millis(900)));
+        assert!(!matches_spec_gen(7, 8, std::time::Duration::from_millis(200)));
+        assert!(!matches_spec_gen(7, 7, std::time::Duration::from_secs(7)));
+    }
 
     #[test]
     fn test_voice_stop_command() {

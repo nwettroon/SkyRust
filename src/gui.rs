@@ -264,6 +264,99 @@ pub(crate) struct Status {
     supertonic_ready: bool,
 }
 
+impl From<crate::agent::StatusSnapshot> for Status {
+    fn from(s: crate::agent::StatusSnapshot) -> Self {
+        let mode = match s.mode {
+            crate::ollama::AgentMode::Desktop => "desktop",
+            crate::ollama::AgentMode::Game => "game",
+            crate::ollama::AgentMode::Ask => "ask",
+        }
+        .to_string();
+        Self {
+            mode,
+            hear_language: s.hear_language,
+            reply_language: s.reply_language,
+            game_bar: s.game_bar,
+            running: s.running,
+            recording: s.recording,
+            always_listen: s.always_listen,
+            vad_hearing: s.vad_hearing,
+            tts_enabled: s.tts_enabled,
+            overlay_enabled: s.overlay_enabled,
+            orb_enabled: s.orb_enabled,
+            virtual_cursor: s.virtual_cursor,
+            target_fps: s.target_fps,
+            frames_per_step: s.frames_per_step as u32,
+            kv_cache_tokens: s.kv_cache_tokens,
+            desktop_model: s.desktop_model,
+            game_model: s.game_model,
+            model: s.model,
+            available_models: s.available_models,
+            model_sizes: s.model_sizes,
+            desktop_res: s.desktop_res,
+            game_res: s.game_res,
+            desktop_percent: s.desktop_percent,
+            game_percent: s.game_percent,
+            card_unused: s.card_unused,
+            card_tried: s.card_tried,
+            ollama_ok: s.ollama_ok,
+            whisper_ok: s.whisper_ok,
+            piper_ok: s.piper_ok,
+            llama_mode: s.llama_mode,
+            llama_model: s.llama_model,
+            llama_models: s
+                .llama_models
+                .into_iter()
+                .map(|m| OmniModel { id: m.id, label: m.label })
+                .collect(),
+            download: Download {
+                active: s.download.active,
+                target: s.download.target,
+                percent: s.download.percent,
+                message: s.download.message,
+                error: s.download.error,
+                done: s.download.done,
+                total: s.download.total,
+                speed: s.download.speed,
+            },
+            active_goal: s.active_goal,
+            last_reply: s.last_reply,
+            logs: s
+                .logs
+                .into_iter()
+                .map(|l| LogLine { time: l.time, level: l.level, message: l.message })
+                .collect(),
+            memories: s
+                .memories
+                .into_iter()
+                .map(|m| Memory { id: m.id, text: m.text })
+                .collect(),
+            use_memory: s.use_memory,
+            live_alone: s.live_alone,
+            free_model: s.free_model,
+            translate: s.translate,
+            direct_voice: s.direct_voice,
+            can_direct_voice: s.can_direct_voice,
+            eyes: s.eyes,
+            only: s.only,
+            only_gone: s.only_gone,
+            programs: s
+                .programs
+                .into_iter()
+                .map(|(h, n)| (h as i64, n))
+                .collect(),
+            rest_look: s.rest_look,
+            early: s.early,
+            nemotron: s.nemotron,
+            nemotron_ready: s.nemotron_ready,
+            cohere: s.cohere,
+            cohere_ready: s.cohere_ready,
+            supertonic: s.supertonic,
+            supertonic_ready: s.supertonic_ready,
+        }
+    }
+}
+
 impl Status {
     /// Everything stands as the "automatic settings" button sets it.
     fn is_auto(&self) -> bool {
@@ -510,8 +603,18 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Msg> {
+        let poll_ms = if !self.status.running
+            && !self.status.download.active
+            && self.intro.is_none()
+            && !self.welcome
+            && crate::appwin::is_minimized()
+        {
+            1500
+        } else {
+            400
+        };
         let mut all = vec![
-            iced::time::every(Duration::from_millis(400)).map(|_| Msg::Tick),
+            iced::time::every(Duration::from_millis(poll_ms)).map(|_| Msg::Tick),
             window::close_requests().map(Msg::Close),
         ];
         // Only while something moves: the window draws nothing by itself otherwise
@@ -531,6 +634,13 @@ impl App {
             return Task::none();
         }
         self.fetching = true;
+        // Fast path: when GUI and engine share the same process, read status straight from memory.
+        if let Some(st) = crate::agent::shared_state() {
+            return Task::perform(
+                async move { Ok(Box::new(Status::from(st.status().await))) },
+                Msg::Status,
+            );
+        }
         let req = self
             .http
             .get(format!("{}/api/status", self.base))
@@ -2060,5 +2170,20 @@ mod tests {
         assert_eq!((buttons(&app, "a"), buttons(&app, "b")), (2, 1));
         let _ = app.update(Msg::Confirm(None));
         assert_eq!(buttons(&app, "a"), 1);
+    }
+
+    #[test]
+    fn status_snapshot_converts_in_memory() {
+        let state = crate::agent::AppState::new(crate::config::Config::default());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let snap = rt.block_on(state.status());
+        let expected_model = snap.model.clone();
+        let expected_fps = snap.target_fps;
+        let expected_res = snap.desktop_res;
+        let gui_status = Status::from(snap);
+        assert_eq!(gui_status.mode, "desktop");
+        assert_eq!(gui_status.model, expected_model);
+        assert_eq!(gui_status.target_fps, expected_fps);
+        assert_eq!(gui_status.desktop_res, expected_res);
     }
 }

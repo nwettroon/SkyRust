@@ -672,7 +672,7 @@ impl LlamaOmniClient {
             "model": "lfm3-omni",
             "stream": false,
             "temperature": if form.is_some() { 0.0 } else { 0.6 },
-            "max_tokens": if form.is_some() { 180 } else { 400 },
+            "max_tokens": if form.is_some_and(|f| !f["properties"]["things"].is_null()) { 700 } else if form.is_some() { 180 } else { 400 },
             "messages": messages
         });
         if let Some(f) = form {
