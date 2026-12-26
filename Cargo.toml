@@ -1,6 +1,6 @@
 [package]
 name = "skyrust"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Fast local Windows computer-use & gaming agent with Arabic voice control powered by Ollama"
 
