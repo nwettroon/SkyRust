@@ -61,6 +61,11 @@ pub fn settle(said: &str, acts: &mut Vec<Act>) {
         *acts = vec![act("talk", "")];
         return;
     }
+    // "How do I split the screen" asks for words, and the windows were moved
+    if ["how", "كيف"].contains(&first) && acts.iter().any(|a| ["arrange_windows", "arrange_icons", "move_icon"].contains(&a.what.as_str())) {
+        *acts = vec![act("talk", "")];
+        return;
+    }
     // "What animals do you see in the video?" wants an answer first. It was marked, or clicked on
     if has(&["what", "describe", "read", "how", "وش", "ايش", "شنو", "اوصف", "اقرا", "كم"])
         && !has(&["mark", "point", "circle", "highlight", "show", "where", "حدد", "علم", "اشر", "وريني", "ورني", "وين", "فين"])
