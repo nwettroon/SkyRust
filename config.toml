@@ -1,0 +1,53 @@
+# إعدادات SkyRust — وكيل التحكم الذكي المحلي مع الصوت العربي
+# يمكنك تعديل هذا الملف وإعادة تشغيل البرنامج لتطبيق التغييرات.
+
+ollama_url = "http://127.0.0.1:11434"
+
+# الموديل الافتراضي لسطح المكتب والاستشارة (مناسب لـ RTX 3070 8GB).
+# خيار أثقل وأدق في النصوص الصغيرة: "qwen3-vl:8b-instruct"
+model = "qwen3-vl:4b-instruct"
+
+# موديل وضع الألعاب السريع (Turbo Game Mode — يستهلك ~1.9GB VRAM فقط وأسرع بكثير).
+game_model = "qwen3-vl:2b-instruct"
+
+web_port = 7860
+whisper_port = 8178
+
+# مسارات نسبية لمجلد SkyRust لتعمل بشكل سليم حتى مع المسارات العربية
+whisper_bin = "runtime/whisper/whisper-server.exe"
+# نموذج Whisper السريع (190MB — أسرع ~6-10 مرات على المعالج).
+# للانتقال لأعلى دقة عربية (أبطأ على المعالج): "runtime/whisper/ggml-large-v3-turbo-q5_0.bin"
+whisper_model = "runtime/whisper/ggml-small-q5_1.bin"
+whisper_threads = 8
+
+piper_bin = "runtime/piper/piper.exe"
+piper_model = "runtime/piper/ar_JO-kareem-medium.onnx"
+
+# وضع سطح المكتب (دقة أعلى لقراءة النصوص والأزرار)
+desktop_width = 1280
+desktop_height = 720
+desktop_jpeg_quality = 75
+desktop_step_delay_ms = 200
+
+# وضع الألعاب التوربو (دقة متوازنة افتراضياً لقراءة النصوص ويمكن تغييرها من الواجهة مباشرة)
+game_width = 960
+game_height = 540
+game_jpeg_quality = 65
+game_step_delay_ms = 30
+
+# خيارات الصوت والأمان والنص العائم
+language = "ar"          # "ar" للعربية أو "en" للإنجليزية
+always_listen = false    # true لبدء الاستماع المستمر تلقائياً بدون ضغط
+vad_threshold = 0.018    # حساسية الميكروفون للاستماع المستمر
+vad_silence_ms = 1000    # مدة السكوت قبل اعتبار الجملة منتهية (زدها إذا كان يقطع كلامك)
+fast_commands = true     # تنفيذ الأوامر الواضحة مباشرة بدون انتظار الموديل (بحث يوتيوب، تبويب جديد...)
+enable_tts = true
+enable_overlay = true    # إظهار النص العائم فوق جميع التطبيقات والألعاب
+enable_orb = true        # شريط عائم صغير أعلى الشاشة لما تصغّر النافذة
+overlay_duration_ms = 8000
+virtual_cursor = true    # مؤشر ماوس ثانٍ مستقل ومضيء للذكاء الاصطناعي
+cursor_speed = "normal"  # "slow" | "normal" | "fast" | "turbo"
+target_fps = 2.0         # معدل الإطارات المستهدف (0.2 إلى 15)
+frames_per_step = 1      # عدد اللقطات المتتالية في كل قرار (1 إلى 3 لفهم الحركة)
+enable_failsafe_corner = true
+max_steps_per_task = 40

@@ -1,0 +1,15 @@
+
+
+Watch out:
+- A question about facts, maths or how something works is talk, never search_google and never open_app. "What is the capital of Spain" -> talk. "كم يساوي 7 في 8" -> talk. "why did you do that" -> talk.
+- Bring back a closed tab -> reopen_tab. "The other tab" or "the second tab" with no name -> next_tab. switch_tab only with a site name.
+- Forward, the page after this one, "قدام" -> forward. Move up -> scroll_up. "Skip this video" -> next_video.
+- Missed what was said, "رجع شوي" -> skip_back.
+- Brightness, too bright, too dark, eyes hurt, "الاضاءة", "السطوع" -> brighter or darker, never sound. Too dark -> brighter. Too bright -> darker.
+- "رجع الصوت" -> pc_unmute. Make the video bigger, "كبر الفيديو" -> fullscreen.
+- Bluetooth on or off -> bluetooth_on or bluetooth_off. A page of Windows settings -> settings with sound, display, apps, update or wifi, never open_app.
+- A file or folder -> click with its name, without opening explorer first.
+- Search on YouTube -> search_youtube only, without opening YouTube first. A video by its place (first, third, last) -> click "the third video", never next_video.
+- Write something here or in the box -> type only, without opening an app. Press the letter or key -> press. Copy, select all, print, save -> press ctrl+c, ctrl+a, ctrl+p, ctrl+s.
+- Play a game for me, beat this level -> play_game.
+- "بعدين", "وبعدها", "then" start one more step: give every step.

@@ -1,0 +1,12 @@
+/target
+/dist
+/logs
+/runtime
+*.lnk
+# What the program writes for its user
+/settings.json
+/memory.json
+/models.json
+/games.json
+/choices.json
+/forms.json

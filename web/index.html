@@ -1,0 +1,901 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SkyRust — وكيل التحكم الذكي المحلي</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --card: #131a2a;
+      --card-2: #192238;
+      --border: #26324d;
+      --text: #e8eefc;
+      --muted: #8ea0c6;
+      --accent: #38bdf8;
+      --accent-2: #6366f1;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+      background: radial-gradient(circle at top right, #162244 0%, var(--bg) 45%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 18px;
+    }
+    .container { max-width: 1260px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; background: var(--card); border: 1px solid var(--border);
+      padding: 14px 18px; border-radius: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 42px; height: 42px; border-radius: 12px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: grid; place-items: center; font-weight: 800; font-size: 20px; color: #fff;
+    }
+    h1 { font-size: 20px; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill {
+      font-size: 12px; padding: 6px 11px; border-radius: 999px;
+      background: var(--card-2); border: 1px solid var(--border);
+      display: inline-flex; align-items: center; gap: 6px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.run { background: var(--accent); box-shadow: 0 0 10px var(--accent); animation: pulse 1s infinite; }
+    @keyframes pulse { 50% { opacity: 0.4; } }
+
+    .grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; }
+    @media (max-width: 940px) { .grid { grid-template-columns: 1fr; } }
+
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .card-title { font-size: 14px; font-weight: 700; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+
+    .screen-wrap {
+      background: #060911; border: 1px solid var(--border); border-radius: 12px;
+      overflow: hidden; aspect-ratio: 16 / 9; display: grid; place-items: center;
+    }
+    .screen-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
+
+    .metrics { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+    .metric {
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 8px 10px; text-align: center;
+    }
+    .metric .val { font-size: 16px; font-weight: 700; color: var(--accent); direction: ltr; }
+    .metric .lbl { font-size: 11px; color: var(--muted); }
+
+    .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    button, select, input {
+      font-family: inherit; font-size: 14px; color: var(--text);
+      background: var(--card-2); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 12px; outline: none;
+    }
+    button { cursor: pointer; transition: 0.15s ease; font-weight: 600; }
+    button:hover { border-color: var(--accent); filter: brightness(1.08); }
+    button.active { background: linear-gradient(135deg, #0284c7, #4f46e5); border-color: transparent; }
+    .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; border: none; }
+    .btn-mic { background: #1e293b; border: 1px solid var(--accent); color: var(--accent); }
+    .btn-mic.rec { background: var(--danger); border-color: var(--danger); color: #fff; animation: pulse 0.9s infinite; }
+    .btn-stop { background: #7f1d1d; border: 1px solid var(--danger); color: #fecaca; font-size: 15px; padding: 12px; }
+    .btn-stop:hover { background: var(--danger); color: #fff; }
+
+    .cmd-row { display: flex; gap: 8px; }
+    .cmd-row input { flex: 1; }
+    .quick { display: flex; flex-wrap: wrap; gap: 6px; }
+    .quick button { font-size: 12px; padding: 6px 10px; border-radius: 999px; }
+
+    .reply-box {
+      background: #0f172a; border-right: 3px solid var(--accent);
+      padding: 10px 12px; border-radius: 10px; font-size: 14px; min-height: 44px;
+    }
+
+    .logs {
+      background: #080c15; border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px; height: 220px; overflow-y: auto; font-size: 12.5px; line-height: 1.6;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .log-item { padding: 3px 6px; border-radius: 6px; background: rgba(255,255,255,0.02); }
+    .log-time { color: var(--muted); font-size: 11px; margin-left: 6px; direction: ltr; display: inline-block; }
+    .log-error { color: #fca5a5; }
+    .log-warn { color: #fcd34d; }
+    .log-ai { color: #7dd3fc; }
+    .log-user { color: #86efac; }
+
+    .hotkeys { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); }
+    kbd {
+      background: var(--card-2); border: 1px solid var(--border);
+      padding: 2px 7px; border-radius: 6px; color: var(--text); font-weight: 700; direction: ltr; display: inline-block;
+    }
+
+    .ollama-alert {
+      display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+      background: rgba(245, 158, 11, 0.14); border: 1px solid var(--warn);
+      border-radius: 14px; padding: 12px 16px; font-size: 13.5px; color: #fde68a;
+    }
+    .ollama-alert.show { display: flex; }
+    .ollama-alert a {
+      color: #0b0f19; background: var(--warn); padding: 7px 14px; border-radius: 8px;
+      text-decoration: none; font-weight: 700; font-size: 13px;
+    }
+    .model-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+    .model-card {
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; display: flex; flex-direction: column; gap: 8px; justify-content: space-between;
+    }
+    .model-name { font-weight: 700; font-size: 14px; direction: ltr; text-align: right; color: var(--text); }
+    .model-meta { font-size: 12px; color: var(--muted); line-height: 1.5; }
+    .badge-ok { color: #86efac; font-size: 12px; font-weight: 700; }
+    .prog-wrap {
+      display: none; flex-direction: column; gap: 6px;
+      background: #0b1220; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    }
+    .prog-wrap.show { display: flex; }
+    .prog-bar { width: 100%; height: 10px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+    .prog-fill {
+      height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.25s ease;
+    }
+    .prog-fill.err { background: var(--danger); }
+    .prog-fill.done { background: var(--ok); }
+    .voice-row {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--card-2); border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo">SR</div>
+        <div>
+          <h1>SkyRust — وكيل التحكم المحلي السريع</h1>
+          <div class="sub">تحكم بالشاشة والألعاب مع صوت عربي محلي عبر Rust + Ollama</div>
+        </div>
+      </div>
+      <div class="pills">
+        <span class="pill"><span id="dot-run" class="dot"></span><span id="lbl-run">خامل</span></span>
+        <span class="pill"><span id="dot-ollama" class="dot"></span>Ollama</span>
+        <span class="pill"><span id="dot-llama" class="dot"></span>Llama RT</span>
+        <span class="pill"><span id="dot-whisper" class="dot"></span>Whisper AR</span>
+        <span class="pill" id="vram-pill" style="direction:ltr;">VRAM: 0.0 GB</span>
+        <button id="btn-llama" onclick="toggleLlamaMode()" title="تشغيل البث المباشر السريع (LFM3-Omni-2B + صوت مباشر بدون Whisper + SSE + KV-Cache)">⚡ بث مباشر (Llama Omni)</button>
+        <select id="sel-llama-voice" title="صوت LFM3-Omni-2B الطبيعي (24 kHz)" onchange="changeLlamaVoice(this.value)">
+          <option value="male">🎙️ صوت Omni: ذكر</option>
+          <option value="female">🎙️ صوت Omni: أنثى</option>
+        </select>
+        <button onclick="unloadModels()" title="تفريغ الموديلات من كرت الشاشة والرام">🧹 تفريغ الذاكرة</button>
+        <button onclick="quitApp()" style="border-color:var(--danger); color:#fecaca;" title="إغلاق خادم SkyRust وWhisper بالكامل">⏻ إغلاق التطبيق</button>
+        <select id="sel-model" title="الموديل" onchange="changeModel(this.value)"></select>
+        <select id="sel-lang" title="اللغة" onchange="changeLang(this.value)">
+          <option value="ar">🌐 العربية</option>
+          <option value="en">🌐 English</option>
+        </select>
+        <button id="btn-tts" onclick="toggleTts()">🔊 الصوت: مفعل</button>
+        <button id="btn-overlay" onclick="toggleOverlay()">💬 النص العائم: مفعل</button>
+        <button id="btn-cursor" onclick="toggleCursor()">🖱️ مؤشر AI ثانٍ: مفعل</button>
+      </div>
+    </header>
+
+    <div id="ollama-alert" class="ollama-alert">
+      <div>⚠️ <strong>برنامج Ollama غير مشغّل أو غير مثبّت!</strong> لتشغيل الموديلات محلياً، حمّله مرة واحدة ثم اضغط إعادة فحص.</div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <a href="https://ollama.com/download/windows" target="_blank" rel="noopener">⬇️ تحميل برنامج Ollama</a>
+        <button onclick="retryOllama()">🔄 تشغيل / إعادة فحص Ollama</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-title">
+          <span>معاينة الشاشة المباشرة <span id="res-badge" style="color:var(--accent); font-size:12px; direction:ltr; display:inline-block; margin-right:6px;"></span></span>
+          <span id="goal-label" style="color:var(--accent); font-weight:600;">—</span>
+        </div>
+        <div class="screen-wrap">
+          <img id="screen-img" src="/api/screen" alt="شاشة الكمبيوتر" />
+        </div>
+        <div class="metrics">
+          <div class="metric"><div class="val" id="m-cap">0ms</div><div class="lbl">التقاط الشاشة</div></div>
+          <div class="metric"><div class="val" id="m-llm">0ms</div><div class="lbl">تفكير الموديل</div></div>
+          <div class="metric"><div class="val" id="m-act">0ms</div><div class="lbl">تنفيذ الحركة</div></div>
+          <div class="metric"><div class="val" id="m-stt">0ms</div><div class="lbl">تحويل الصوت</div></div>
+          <div class="metric"><div class="val" id="m-fps">0.0</div><div class="lbl">الإطارات الفعلية FPS</div></div>
+        </div>
+        <div class="hotkeys">
+          <span><kbd>F8</kbd> اضغط وتكلم بالعربي</span>
+          <span><kbd>F9</kbd> إيقاف فوري للطوارئ</span>
+          <span><kbd>F10</kbd> تبديل الوضع</span>
+          <span>الزاوية العلوية اليسرى بالماوس = إيقاف أمان</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">وضع التشغيل والأوامر</div>
+        <div class="modes">
+          <button id="mode-desktop" onclick="setMode('desktop')">🖥️ سطح المكتب</button>
+          <button id="mode-game" onclick="setMode('game')">🎮 وضع الألعاب</button>
+          <button id="mode-ask" onclick="setMode('ask')">👁️ استشارة فقط</button>
+        </div>
+
+        <div class="card-title" style="margin-top:2px;">
+          <span>دقة الشاشة للوضع الحالي (الوضوح مقابل السرعة)</span>
+        </div>
+        <select id="sel-res" onchange="changeRes(this.value)">
+          <option value="512x288">⚡ توربو (512×288) — أسرع ما يمكن</option>
+          <option value="768x432">🎮 سريع (768×432) — ألعاب</option>
+          <option value="960x540">⚖️ متوازن (960×540) — نصوص وألعاب</option>
+          <option value="1280x720">🖥️ عالي HD (1280×720) — سطح مكتب</option>
+          <option value="1600x900">🔍 فائق الوضوح (1600×900) — نصوص صغيرة</option>
+        </select>
+
+        <div class="card-title" style="margin-top:2px;">
+          <span>معدل الإطارات (FPS) وعدد اللقطات في القرار</span>
+        </div>
+        <div class="cmd-row">
+          <select id="sel-fps" onchange="changeFps()" style="flex:1;">
+            <option value="0.5">0.5 FPS (هادئ)</option>
+            <option value="1">1 FPS (عادي)</option>
+            <option value="2">2 FPS (متوازن)</option>
+            <option value="5">5 FPS (سريع)</option>
+            <option value="10">10 FPS (سريع جداً)</option>
+            <option value="15">15 FPS (فائق)</option>
+            <option value="20">20 FPS (توربو)</option>
+            <option value="30">30 FPS (فيديو)</option>
+            <option value="60">60 FPS (بلا انتظار)</option>
+          </select>
+          <select id="sel-frames" onchange="changeFps()" style="flex:1;">
+            <option value="1">1 إطار/قرار (الأسرع)</option>
+            <option value="2">2 إطار/قرار (فهم الحركة)</option>
+            <option value="3">3 إطارات/قرار (تتبع حركة)</option>
+            <option value="4">4 إطارات/قرار (تفاصيل حركة)</option>
+            <option value="5">5 إطارات/قرار (مقطع طويل)</option>
+            <option value="6">6 إطارات/قرار (أقصى تتبع)</option>
+          </select>
+        </div>
+
+        <div class="card-title" style="margin-top:2px;">
+          <span>حجم ذاكرة KV-Cache (السرعة مقابل الذاكرة والسياق)</span>
+        </div>
+        <select id="sel-kv-cache" onchange="changeKvCache(this.value)">
+          <option value="2048">⚡ صغير جداً (2K — أقل VRAM، لإطار 1 سريع)</option>
+          <option value="4096">🎮 صغير (4K — سريع للألعاب وإطار 1–2)</option>
+          <option value="8192">⭐ متوازن — الأفضل (8K — 1–4 إطارات + صوت)</option>
+          <option value="12288">🖥️ كبير (12K — حتى 6 إطارات عالية الدقة)</option>
+          <option value="16384">🧠 أقصى سعة (16K — سياق طويل جداً)</option>
+          <option value="0">🚫 بدون KV-Cache (إعادة حساب كل خطوة)</option>
+        </select>
+
+        <div class="cmd-row">
+          <input id="cmd-input" type="text" placeholder="اكتب أمرك بالعربي أو الإنجليزي..." onkeydown="if(event.key==='Enter') sendCmd()" />
+          <button class="btn-primary" onclick="sendCmd()">إرسال</button>
+          <button onclick="queueCmd()" title="إضافة للطابور لينفّذها بالترتيب">+ طابور</button>
+        </div>
+
+        <div class="cmd-row">
+          <button id="btn-mic" class="btn-mic" style="flex:1" onclick="toggleMic()">🎙️ تسجيل يدوي (أو F8)</button>
+          <button id="btn-always" onclick="toggleAlwaysListen()" style="flex:1">👂 استماع مستمر: متوقف</button>
+        </div>
+        <div class="cmd-row">
+          <button onclick="testOverlay()" style="flex:1; font-size:12.5px; padding:7px 10px;">👁️ تجربة النص العائم</button>
+          <button onclick="testCursor()" style="flex:1; font-size:12.5px; padding:7px 10px;">✨ تجربة المؤشر الثاني</button>
+        </div>
+        <div class="card-title" style="margin-top:2px;">
+          <span>سرعة حركة الماوس السلسة</span>
+        </div>
+        <select id="sel-speed" onchange="changeSpeed(this.value)">
+          <option value="slow">🐢 هادئ ودقيق</option>
+          <option value="normal">⚖️ متوازن (تكيّفي حسب المهمة والاستعجال)</option>
+          <option value="fast">⚡ سريع</option>
+          <option value="turbo">🚀 فائق السرعة</option>
+        </select>
+
+        <div class="quick">
+          <button onclick="quick('اوصف لي ما يظهر على الشاشة الآن بالعربي','ask')">👁️ وش على الشاشة؟</button>
+          <button onclick="quick('افتح المتصفح','desktop')">🌐 افتح المتصفح</button>
+          <button onclick="quick('افتح المفكرة واكتب مرحبا من SkyRust','desktop')">📝 افتح المفكرة</button>
+          <button onclick="quick('العب وتحرك للأمام وتفادى العقبات','game')">🎮 ابدأ اللعب</button>
+        </div>
+
+        <button class="btn-stop" onclick="stopAll()">🛑 إيقاف فوري (F9)</button>
+
+        <div class="card-title">آخر رد من المساعد</div>
+        <div id="reply-box" class="reply-box">—</div>
+
+        <div class="card-title">
+          <span>سجل العمليات المباشر</span>
+          <span style="display:flex; gap:6px;">
+            <button onclick="openLogFile()" style="font-size:11px; padding:3px 8px;">📄 فتح السجل</button>
+            <button onclick="copyLogFile()" style="font-size:11px; padding:3px 8px;">📋 نسخ السجل</button>
+          </span>
+        </div>
+        <div id="logs" class="logs"></div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="card-title">
+          <span>📋 تجزئة المهمة والطابور (Planner &amp; Queue)</span>
+          <button onclick="clearQueue()" style="font-size:11.5px; padding:4px 9px;">مسح الطابور</button>
+        </div>
+        <div id="plan-list" style="display:flex; flex-direction:column; gap:6px; font-size:13px;"></div>
+        <div class="card-title" style="margin-top:4px;"><span>المهام المنتظرة في الطابور</span></div>
+        <div id="queue-list" style="display:flex; flex-direction:column; gap:6px; font-size:13px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>🧠 الذاكرة الدائمة (Memory)</span>
+          <button onclick="clearMemories()" style="font-size:11.5px; padding:4px 9px;">مسح الكل</button>
+        </div>
+        <div class="cmd-row">
+          <input id="mem-input" type="text" placeholder="أضف معلومة أو تفضيل يتذكره دائماً..." onkeydown="if(event.key==='Enter') addMemory()" />
+          <button class="btn-primary" onclick="addMemory()">حفظ</button>
+        </div>
+        <div id="memory-list" style="display:flex; flex-direction:column; gap:6px; font-size:13px; max-height:170px; overflow-y:auto;"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>📦 إدارة وتحميل الموديلات (للتجهيز السريع ومشاركة التطبيق)</span>
+        <span style="font-size:12px; font-weight:500;">اضغط زر التحميل وسيُجهّز كل شيء تلقائياً داخل التطبيق</span>
+      </div>
+
+      <div id="prog-wrap" class="prog-wrap">
+        <div style="display:flex; justify-content:space-between; font-size:13px;">
+          <span id="prog-msg">—</span>
+          <span id="prog-pct" style="direction:ltr; font-weight:700; color:var(--accent);">0%</span>
+        </div>
+        <div class="prog-bar"><div id="prog-fill" class="prog-fill"></div></div>
+      </div>
+
+      <div id="model-cards" class="model-grid"></div>
+
+      <div class="cmd-row">
+        <input id="custom-model-input" type="text" placeholder="اسم أي موديل آخر من Ollama مثل: gemma3:4b أو qwen3-vl:8b-instruct" style="direction:ltr; text-align:left;" onkeydown="if(event.key==='Enter') pullCustomModel()" />
+        <button class="btn-primary" onclick="pullCustomModel()">⬇️ تحميل موديل</button>
+      </div>
+
+      <div class="voice-row">
+        <div style="display:flex; flex-direction:column; gap:4px;">
+          <strong>🎙️ محركات الصوت العربي المحلية (على المعالج — 0GB VRAM)</strong>
+          <div style="display:flex; gap:10px; font-size:12.5px;">
+            <span id="voice-stt-status">الاستماع (Whisper): ...</span>
+            <span id="voice-tts-status">النطق (Piper): ...</span>
+          </div>
+        </div>
+        <button id="btn-setup-voice" class="btn-mic" onclick="setupVoice()">🎙️ تحميل وتجهيز محركات الصوت العربي (~265 MB)</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let currentMode = 'desktop';
+    let lastModelsKey = '';
+    let isLlamaMode = false;
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const st = await res.json();
+
+        currentMode = st.mode;
+        ['desktop', 'game', 'ask'].forEach(m => {
+          document.getElementById('mode-' + m).classList.toggle('active', m === st.mode);
+        });
+
+        const dotRun = document.getElementById('dot-run');
+        dotRun.className = 'dot ' + (st.running ? 'run' : 'ok');
+        document.getElementById('lbl-run').textContent = st.running ? 'يعمل الآن' : 'جاهز';
+
+        document.getElementById('dot-ollama').className = 'dot ' + (st.ollama_ok ? 'ok' : '');
+        document.getElementById('dot-llama').className = 'dot ' + (st.llama_ok ? 'run' : '');
+        document.getElementById('dot-whisper').className = 'dot ' + (st.whisper_ok ? 'ok' : '');
+        const btnLlama = document.getElementById('btn-llama');
+        if (btnLlama) {
+          btnLlama.classList.toggle('active', !!st.llama_mode);
+          btnLlama.textContent = st.llama_mode ? '⚡ بث مباشر: مفعل (بدون Whisper)' : '⚡ بث مباشر (Llama Omni)';
+          btnLlama.disabled = !st.llama_installed && !st.llama_mode;
+        }
+        const selLv = document.getElementById('sel-llama-voice');
+        if (st.llama_voice && selLv && selLv.value !== st.llama_voice) selLv.value = st.llama_voice;
+        document.getElementById('ollama-alert').classList.toggle('show', !st.ollama_ok);
+
+        document.getElementById('voice-stt-status').innerHTML = 'الاستماع (Whisper): ' + (st.whisper_ok ? '<span class="badge-ok">جاهز ✓</span>' : '<span style="color:#fcd34d">غير جاهز</span>');
+        document.getElementById('voice-tts-status').innerHTML = 'النطق (Piper): ' + (st.piper_ok ? '<span class="badge-ok">جاهز ✓</span>' : '<span style="color:#fcd34d">غير جاهز</span>');
+        const voiceBtn = document.getElementById('btn-setup-voice');
+        if (st.whisper_ok && st.piper_ok) {
+          voiceBtn.textContent = '✅ محركات الصوت العربي جاهزة';
+        } else {
+          voiceBtn.textContent = '🎙️ تحميل وتجهيز محركات الصوت العربي (~265 MB)';
+        }
+        voiceBtn.disabled = !!(st.download && st.download.active);
+
+        renderModelCards(st.available_models || [], !!(st.download && st.download.active), st.ollama_ok);
+        renderDownloadProgress(st.download);
+        renderVramAndMemory(st);
+
+        document.getElementById('btn-tts').textContent = !st.tts_enabled
+          ? '🔇 بدون صوت (نص فقط)'
+          : (st.llama_mode && st.llama_tts_supported ? '🔊 الصوت: Omni 24kHz' : '🔊 الصوت: مفعل');
+        const selLvEl = document.getElementById('sel-llama-voice');
+        if (selLvEl) {
+          selLvEl.disabled = !!(st.llama_mode && !st.llama_tts_supported);
+          selLvEl.title = (st.llama_mode && !st.llama_tts_supported)
+            ? 'هذا الموديل يستخدم نطق Piper/Windows المحلي'
+            : 'صوت LFM3-Omni-2B الطبيعي (24 kHz)';
+        }
+        document.getElementById('btn-overlay').textContent = st.overlay_enabled ? '💬 النص العائم: مفعل' : '💬 النص العائم: متوقف';
+        document.getElementById('btn-overlay').classList.toggle('active', !!st.overlay_enabled);
+        const btnCursor = document.getElementById('btn-cursor');
+        btnCursor.textContent = st.virtual_cursor ? '🖱️ مؤشر AI ثانٍ: مفعل' : '🖱️ الماوس الأساسي';
+        btnCursor.classList.toggle('active', !!st.virtual_cursor);
+        const selSpeed = document.getElementById('sel-speed');
+        if (st.cursor_speed && selSpeed.value !== st.cursor_speed) selSpeed.value = st.cursor_speed;
+        const selLang = document.getElementById('sel-lang');
+        if (st.language && selLang.value !== st.language) selLang.value = st.language;
+
+        const alwaysBtn = document.getElementById('btn-always');
+        if (st.always_listen) {
+          alwaysBtn.className = st.vad_hearing ? 'btn-mic rec' : 'active';
+          alwaysBtn.textContent = st.vad_hearing ? '🗣️ جاري التقاط كلامك...' : '🟢 أستمع لك دائماً (بدون ضغط)';
+        } else {
+          alwaysBtn.className = '';
+          alwaysBtn.textContent = '👂 استماع مستمر: متوقف';
+        }
+
+        const micBtn = document.getElementById('btn-mic');
+        if (st.recording) {
+          micBtn.classList.add('rec');
+          micBtn.textContent = '⏹️ جاري التسجيل... اضغط للإرسال';
+        } else {
+          micBtn.classList.remove('rec');
+          micBtn.textContent = '🎙️ اضغط للتحدث بالعربي (أو F8)';
+        }
+
+        document.getElementById('goal-label').textContent = st.active_goal || '—';
+        document.getElementById('reply-box').textContent = st.last_reply || '—';
+
+        document.getElementById('m-cap').textContent = st.telemetry.capture_ms + 'ms';
+        document.getElementById('m-llm').textContent = st.telemetry.llm_ms + 'ms';
+        document.getElementById('m-act').textContent = st.telemetry.action_ms + 'ms';
+        document.getElementById('m-stt').textContent = st.telemetry.stt_ms + 'ms';
+        document.getElementById('m-fps').textContent = (st.telemetry.actual_fps || 0).toFixed(1);
+
+        if (st.target_fps != null) {
+          const sf = document.getElementById('sel-fps');
+          const key = String(Number(st.target_fps));
+          if (sf.value !== key && Array.from(sf.options).some(o => o.value === key)) sf.value = key;
+        }
+        if (st.frames_per_step != null) {
+          const sfn = document.getElementById('sel-frames');
+          const fk = String(st.frames_per_step);
+          if (sfn.value !== fk) sfn.value = fk;
+        }
+        if (st.kv_cache_tokens != null) {
+          const skv = document.getElementById('sel-kv-cache');
+          const kv = String(st.kv_cache_tokens);
+          if (skv && !skv.disabled && skv.value !== kv) skv.value = kv;
+        }
+
+        if (st.active_res) {
+          const resKey = st.active_res[0] + 'x' + st.active_res[1];
+          document.getElementById('res-badge').textContent = '(' + st.active_res[0] + '×' + st.active_res[1] + ')';
+          const selRes = document.getElementById('sel-res');
+          if (selRes.value !== resKey) {
+            const exists = Array.from(selRes.options).some(o => o.value === resKey);
+            if (exists) selRes.value = resKey;
+          }
+        }
+
+        isLlamaMode = !!st.llama_mode;
+        const sel = document.getElementById('sel-model');
+        if (st.llama_mode) {
+          const lm = (st.llama_models && st.llama_models.length)
+            ? st.llama_models
+            : [{ id: st.llama_model || 'lfm3-omni-2b-q8', label: '⚡ LFM3-Omni-2B (Llama RT)' }];
+          const key = 'llama|' + lm.map(m => m.id).join(',') + '|' + (st.llama_model || '');
+          if (key !== lastModelsKey) {
+            lastModelsKey = key;
+            sel.innerHTML = lm.map(m => `<option value="${m.id}" ${m.id === st.llama_model ? 'selected' : ''}>${m.label}</option>`).join('');
+          }
+          if (sel.dataset.busy !== '1') {
+            sel.disabled = false;
+          }
+          sel.title = 'اختر موديل البث المباشر (الفيديو والصوت الحي)';
+        } else {
+          if (sel.dataset.busy !== '1') {
+            sel.disabled = false;
+          }
+          sel.title = 'الموديل (Ollama)';
+          const list = st.available_models.length ? st.available_models : [st.model];
+          const key = list.join(',') + '|' + st.model;
+          if (key !== lastModelsKey) {
+            lastModelsKey = key;
+            sel.innerHTML = list.map(m => `<option value="${m}" ${m===st.model?'selected':''}>${m}</option>`).join('');
+          }
+        }
+
+        const logsEl = document.getElementById('logs');
+        logsEl.innerHTML = st.logs.slice().reverse().map(l =>
+          `<div class="log-item log-${l.level}"><span class="log-time">${l.time}</span>${escapeHtml(l.message)}</div>`
+        ).join('');
+      } catch (e) {}
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function renderVramAndMemory(st) {
+      const loaded = st.loaded_models || [];
+      const totalVramMb = loaded.reduce((acc, m) => acc + (m.size_vram_mb || 0), 0);
+      const vramPill = document.getElementById('vram-pill');
+      if (st.llama_mode && st.llama_ok) {
+        const activeLabel = st.llama_model || 'Omni';
+        vramPill.textContent = loaded.length > 0
+          ? 'GPU: ' + activeLabel + ' (Llama RT) + Ollama ' + (totalVramMb / 1024).toFixed(1) + ' GB'
+          : 'GPU: ' + activeLabel + ' (Llama RT)';
+      } else {
+        vramPill.textContent = 'VRAM: ' + (totalVramMb / 1024).toFixed(1) + ' GB (' + loaded.length + ')';
+      }
+
+      const planEl = document.getElementById('plan-list');
+      const steps = st.plan_steps || [];
+      planEl.innerHTML = steps.length
+        ? steps.map((s, i) => {
+            const icon = s.status === 'done' ? '✅' : (s.status === 'in_progress' ? '⏳' : '⬜');
+            return `<div class="log-item">${icon} <strong>${i + 1}.</strong> ${escapeHtml(s.title)}</div>`;
+          }).join('')
+        : '<div style="color:var(--muted); font-size:12.5px;">لا توجد خطة مقسمة حالياً — عند إرسال أمر مركّب سيتم تقسيمه تلقائياً.</div>';
+
+      const qEl = document.getElementById('queue-list');
+      const q = st.task_queue || [];
+      qEl.innerHTML = q.length
+        ? q.map((t, i) => `<div class="log-item" style="display:flex; justify-content:space-between; align-items:center;"><span>${i + 1}. ${escapeHtml(t.text)}</span><button onclick="removeQueue(${t.id})" style="padding:2px 8px; font-size:11px;">×</button></div>`).join('')
+        : '<div style="color:var(--muted); font-size:12.5px;">الطابور فارغ.</div>';
+
+      const memEl = document.getElementById('memory-list');
+      const mems = st.memories || [];
+      memEl.innerHTML = mems.length
+        ? mems.slice().reverse().map(m => `<div class="log-item" style="display:flex; justify-content:space-between; align-items:center; gap:8px;"><span>• ${escapeHtml(m.text)}</span><button onclick="deleteMemory(${m.id})" style="padding:2px 8px; font-size:11px;">×</button></div>`).join('')
+        : '<div style="color:var(--muted); font-size:12.5px;">لا توجد ذكريات محفوظة بعد. قل "تذكر أن..." أو أضفها هنا.</div>';
+    }
+
+    async function toggleLlamaMode() {
+      const btn = document.getElementById('btn-llama');
+      btn.disabled = true;
+      btn.textContent = '⏳ جاري التبديل...';
+      try {
+        await fetch('/api/llama/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+      } catch (e) {}
+      btn.disabled = false;
+      refreshStatus();
+    }
+
+    async function changeLlamaVoice(voice) {
+      await fetch('/api/llama/voice', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ voice })
+      });
+      refreshStatus();
+    }
+
+    async function unloadModels() {
+      await fetch('/api/models/unload', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function quitApp() {
+      try { await fetch('/api/quit', { method: 'POST' }); } catch (e) {}
+      document.getElementById('lbl-run').textContent = 'تم الإغلاق';
+      document.getElementById('dot-run').className = 'dot';
+      document.getElementById('reply-box').textContent = '⏻ تم إغلاق SkyRust بالكامل (الخادم + Whisper + الذاكرة). يمكنك إغلاق هذا التبويب الآن.';
+    }
+
+    async function queueCmd() {
+      const inp = document.getElementById('cmd-input');
+      const text = inp.value.trim();
+      if (!text) return;
+      inp.value = '';
+      await fetch('/api/queue/add', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ text, mode: currentMode })
+      });
+      refreshStatus();
+    }
+
+    async function removeQueue(id) {
+      await fetch('/api/queue/remove', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ id })
+      });
+      refreshStatus();
+    }
+
+    async function clearQueue() {
+      await fetch('/api/queue/clear', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function addMemory() {
+      const inp = document.getElementById('mem-input');
+      const text = inp.value.trim();
+      if (!text) return;
+      inp.value = '';
+      await fetch('/api/memory/add', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ text })
+      });
+      refreshStatus();
+    }
+
+    async function deleteMemory(id) {
+      await fetch('/api/memory/delete', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ id })
+      });
+      refreshStatus();
+    }
+
+    async function clearMemories() {
+      await fetch('/api/memory/clear', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function openLogFile() {
+      await fetch('/api/logs/open', { method: 'POST' });
+    }
+
+    async function copyLogFile() {
+      try {
+        const res = await fetch('/api/logs/file');
+        const txt = await res.text();
+        await navigator.clipboard.writeText(txt);
+        alert('تم نسخ آخر السجل! الصقه هنا أو قل للمساعد يقرأ logs/latest.log.');
+      } catch (e) {}
+    }
+
+    async function sendCmd() {
+      const inp = document.getElementById('cmd-input');
+      const text = inp.value.trim();
+      if (!text) return;
+      inp.value = '';
+      await fetch('/api/command', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ text, mode: currentMode })
+      });
+      refreshStatus();
+    }
+
+    async function quick(text, mode) {
+      await fetch('/api/command', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ text, mode })
+      });
+      refreshStatus();
+    }
+
+    async function stopAll() {
+      await fetch('/api/stop', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function setMode(mode) {
+      await fetch('/api/mode', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ mode })
+      });
+      refreshStatus();
+    }
+
+    async function changeModel(model) {
+      if (isLlamaMode) {
+        const sel = document.getElementById('sel-model');
+        if (sel) {
+          sel.dataset.busy = '1';
+          sel.disabled = true;
+        }
+        try {
+          await fetch('/api/llama/model', {
+            method: 'POST', headers: {'Content-Type':'application/json'},
+            body: JSON.stringify({ model })
+          });
+        } catch (e) {}
+        if (sel) {
+          delete sel.dataset.busy;
+          sel.disabled = false;
+        }
+        refreshStatus();
+        return;
+      }
+      await fetch('/api/model', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ model })
+      });
+      refreshStatus();
+    }
+
+    const RECOMMENDED_MODELS = [
+      { id: 'qwen3-vl:2b-instruct', size: '1.9 GB', desc: 'سريع جداً لوضع الألعاب — كروت 4GB+ VRAM' },
+      { id: 'qwen3-vl:4b-instruct', size: '3.3 GB', desc: 'الأفضل لسطح المكتب واللغة العربية — كروت 6–8GB VRAM' },
+      { id: 'lfm3-omni:2b', size: '2.0 GB', desc: 'موديل Omni خفيف يدعم بث الفيديو (2 FPS) والصوت والعربية — مثالي لـ 8GB VRAM' },
+      { id: 'hf.co/mradermacher/Qwen2.5-Omni-7B-GGUF:Q4_K_M', size: '6.2 GB', desc: 'موديل Qwen2.5 Omni 4-bit يدعم الفيديو والصوت — يتطلب 8GB+ VRAM' },
+      { id: 'ahmadwaqar/smolvlm2-agentic-gui:latest', size: '2.0 GB', desc: 'موديل GUI خفيف وسريع للنقر على الواجهات (أفضل بالإنجليزية)' },
+      { id: 'hf.co/mradermacher/UI-TARS-1.5-7B-GGUF:Q4_K_M', size: '5.5 GB', desc: 'موديل GUI احترافي عالي الدقة للكمبيوتر (8GB VRAM، أفضل بالإنجليزية)' },
+      { id: 'qwen3-vl:8b-instruct', size: '6.2 GB', desc: 'أعلى دقة لقراءة النصوص الصغيرة والعربية — كروت 10GB+ VRAM' }
+    ];
+
+    function renderModelCards(installed, busy, ollamaOk) {
+      const wrap = document.getElementById('model-cards');
+      const norm = s => String(s || '').toLowerCase();
+      wrap.innerHTML = RECOMMENDED_MODELS.map(m => {
+        const isInstalled = installed.some(x => norm(x) === norm(m.id) || norm(x) === norm(m.id) + ':latest');
+        const btn = isInstalled
+          ? `<span class="badge-ok">✓ مثبّت وجاهز</span>`
+          : `<button onclick="pullModel('${m.id}')" ${(!ollamaOk || busy) ? 'disabled' : ''}>⬇️ تحميل (${m.size})</button>`;
+        return `<div class="model-card">
+          <div>
+            <div class="model-name">${m.id}</div>
+            <div class="model-meta">${m.desc}</div>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="font-size:11.5px; color:var(--muted); direction:ltr;">${m.size}</span>
+            ${btn}
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    function renderDownloadProgress(dl) {
+      const wrap = document.getElementById('prog-wrap');
+      if (!dl || (!dl.active && !dl.message)) {
+        wrap.classList.remove('show');
+        return;
+      }
+      wrap.classList.add('show');
+      document.getElementById('prog-msg').textContent = dl.message || '';
+      document.getElementById('prog-pct').textContent = (dl.percent || 0) + '%';
+      const fill = document.getElementById('prog-fill');
+      fill.style.width = (dl.percent || 0) + '%';
+      fill.className = 'prog-fill' + (dl.error ? ' err' : (dl.percent === 100 && !dl.active ? ' done' : ''));
+    }
+
+    async function pullModel(model) {
+      await fetch('/api/models/pull', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ model })
+      });
+      refreshStatus();
+    }
+
+    async function pullCustomModel() {
+      const inp = document.getElementById('custom-model-input');
+      const m = inp.value.trim();
+      if (!m) return;
+      inp.value = '';
+      await pullModel(m);
+    }
+
+    async function setupVoice() {
+      await fetch('/api/setup/voice', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function retryOllama() {
+      await fetch('/api/ollama/retry', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function changeRes(val) {
+      const [w, h] = val.split('x').map(Number);
+      if (!w || !h) return;
+      await fetch('/api/resolution', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ width: w, height: h })
+      });
+      document.getElementById('screen-img').src = '/api/screen?t=' + Date.now();
+      setTimeout(refreshStatus, 250);
+    }
+
+    async function changeFps() {
+      const fps = Number(document.getElementById('sel-fps').value);
+      const frames = Number(document.getElementById('sel-frames').value);
+      await fetch('/api/fps', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ target_fps: fps, frames_per_step: frames })
+      });
+      refreshStatus();
+    }
+
+    async function changeKvCache(val) {
+      const sel = document.getElementById('sel-kv-cache');
+      if (sel) sel.disabled = true;
+      try {
+        await fetch('/api/kv-cache', {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ tokens: Number(val) })
+        });
+      } catch (e) {}
+      if (sel) sel.disabled = false;
+      refreshStatus();
+    }
+
+    async function toggleTts() {
+      await fetch('/api/tts/toggle', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function toggleMic() {
+      await fetch('/api/ptt/toggle', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function toggleAlwaysListen() {
+      await fetch('/api/voice/always-listen', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({})
+      });
+      refreshStatus();
+    }
+
+    async function changeLang(language) {
+      await fetch('/api/language', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ language })
+      });
+      refreshStatus();
+    }
+
+    async function toggleOverlay() {
+      await fetch('/api/overlay/toggle', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function testOverlay() {
+      await fetch('/api/overlay/test', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function toggleCursor() {
+      await fetch('/api/cursor/toggle', { method: 'POST' });
+      refreshStatus();
+    }
+
+    async function changeSpeed(speed) {
+      await fetch('/api/cursor/speed', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ speed })
+      });
+      refreshStatus();
+    }
+
+    async function testCursor() {
+      await fetch('/api/cursor/test', { method: 'POST' });
+      refreshStatus();
+    }
+
+    setInterval(refreshStatus, 600);
+    setInterval(() => {
+      document.getElementById('screen-img').src = '/api/screen?t=' + Date.now();
+    }, 1100);
+    refreshStatus();
+  </script>
+</body>
+</html>
