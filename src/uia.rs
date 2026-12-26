@@ -1419,6 +1419,25 @@ mod tests {
         assert_eq!(picture_in_card([1576, 915, 1778, 960], [1540, 551, 1778, 984]), Some([1540, 551, 1778, 907]));
     }
 
+    /// Reads the windows that are open, presses nothing: how long it takes, and when a browser first shows its links.
+    #[test]
+    #[ignore]
+    fn how_long_reading_takes() {
+        let title = std::env::var("SKYRUST_UIA_TITLE").unwrap_or_default();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(4) {
+            let from = started.elapsed().as_millis();
+            let seen = read_windows(if title.is_empty() { 3 } else { 12 }, Duration::ZERO);
+            let of: Vec<String> = seen
+                .iter()
+                .filter(|w| crate::intent::is_browser_title(&w.title) && w.title.contains(&title))
+                .map(|w| format!("links {} of {}", w.items.iter().filter(|i| i.kind == ItemKind::Link).count(), w.items.len()))
+                .collect();
+            println!("## at {from} ms, took {} ms: {} windows, browsers: {of:?}", started.elapsed().as_millis() - from, seen.len());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn checks_for_robots_are_known() {
         assert!(proves_human("I'm not a robot") && proves_human("أنا لست برنامج روبوت"));

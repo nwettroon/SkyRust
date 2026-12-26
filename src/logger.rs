@@ -32,7 +32,7 @@ impl SessionLogger {
         };
         logger.write_raw(&format!(
             "\n========== SkyRust Session Started [{}] ==========\n",
-            now_hms()
+            stamp()
         ));
         logger
     }
@@ -42,7 +42,7 @@ impl SessionLogger {
     }
 
     pub fn log(&self, category: &str, msg: &str) {
-        let line = format!("[{}] [{}] {}\n", now_hms(), category, msg.trim_end());
+        let line = format!("[{}] [{}] {}\n", stamp(), category, msg.trim_end());
         self.write_raw(&line);
     }
 
@@ -66,7 +66,7 @@ impl SessionLogger {
         let compact_raw = raw_reply.replace('\n', " ").replace('\r', "");
         let line = format!(
             "[{}] [STEP #{step}] mode={mode} model={model} cap={capture_ms}ms llm={llm_ms}ms act={action_ms}ms diff={diff_str} done={done} actions=[{actions}] raw={compact_raw}\n",
-            now_hms()
+            stamp()
         );
         self.write_raw(&line);
     }
@@ -101,16 +101,15 @@ impl SessionLogger {
     }
 }
 
-fn now_hms() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let local = secs + 3 * 3600;
-    let h = (local / 3600) % 24;
-    let m = (local / 60) % 60;
-    let s = local % 60;
-    format!("{h:02}:{m:02}:{s:02}")
+/// The clock of this PC, in its own time zone.
+pub fn now_hms() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+fn stamp() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
 #[cfg(test)]
@@ -141,6 +140,8 @@ mod tests {
         assert!(tail.contains("SkyRust Session Started"));
         assert!(tail.contains("ايش اسمك؟"));
         assert!(tail.contains("اسمي SkyRust"));
+        let line = tail.lines().find(|l| l.contains("USER_CMD")).unwrap();
+        assert!(line.starts_with("[20") && line.as_bytes()[5] == b'-' && line.as_bytes()[20] == b']', "{line}");
         let _ = fs::remove_file(&tmp);
     }
 }

@@ -13,6 +13,7 @@ mod meter;
 mod supertonic;
 mod scroll;
 mod sense;
+mod silero;
 mod sound;
 mod choices;
 mod context;
@@ -53,6 +54,7 @@ mod seek;
 mod locate;
 mod desk;
 mod tile;
+mod trusted;
 mod system;
 mod target;
 mod world;
@@ -213,6 +215,10 @@ fn attach_terminal() {
 fn main() -> Result<()> {
     if std::env::args().any(|a| a == cohere::FLAG) {
         cohere::serve();
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == silero::FLAG) {
+        silero::serve();
         return Ok(());
     }
     if std::env::args().any(|a| a == supertonic::FLAG) {
@@ -468,7 +474,7 @@ async fn serve(cfg: Config) -> Result<()> {
         });
     }
 
-    let (vad_tx, mut vad_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (vad_tx, mut vad_rx) = tokio::sync::mpsc::unbounded_channel::<voice::Utterance>();
     let (barge_tx, mut barge_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (short_tx, mut short_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (spec_tx, mut spec_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, Vec<u8>)>();
@@ -492,6 +498,9 @@ async fn serve(cfg: Config) -> Result<()> {
             }
         });
     }
+    if let Some(dir) = voice::whisper_dir(&cfg.whisper_bin) {
+        silero::set_place(dir);
+    }
     let recorder = AudioRecorder::new(
         Some(vad_tx),
         Some(barge_tx),
@@ -503,8 +512,9 @@ async fn serve(cfg: Config) -> Result<()> {
     {
         let st = state.clone();
         tokio::spawn(async move {
-            while let Some(wav) = vad_rx.recv().await {
-                process_voice_wav(st.clone(), wav, true).await;
+            while let Some(u) = vad_rx.recv().await {
+                st.more_follows(u.cut);
+                process_voice_wav(st.clone(), u.wav, true).await;
             }
         });
     }

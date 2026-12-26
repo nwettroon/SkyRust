@@ -124,6 +124,32 @@ pub fn as_said(mut s: Skill, begun: Option<&str>, said: &str) -> Skill {
     s
 }
 
+/// Whether these steps come from the user: the model wrote its own when it was only told "learn this". Every key it
+/// names and most of the other words have to be in what the user said, now or before.
+pub fn said_by_user(how: &str, said: &str) -> bool {
+    const KEYS: &[&str] = &["ctrl", "control", "alt", "shift", "enter", "escape", "esc", "tab", "delete", "backspace", "كنترول", "شفت", "انتر"];
+    const SMALL: &[&str] = &[
+        "the", "a", "an", "to", "of", "in", "on", "at", "it", "is", "and", "or", "then", "you", "user", "for", "with", "by", "press", "click", "key", "button", "first", "في", "علي", "ثم", "من", "الي",
+        "اضغط", "زر", "اول",
+    ];
+    let same = |a: &str, b: &str| a == b || matches!((a, b), ("ctrl", "control") | ("control", "ctrl") | ("esc", "escape") | ("escape", "esc"));
+    let heard: Vec<String> = crate::intent::words(said).into_iter().map(|w| w.norm).collect();
+    let steps: Vec<String> = crate::intent::words(&how.replace(['+', '/'], " "))
+        .into_iter()
+        .map(|w| w.norm.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+        .filter(|w| !w.is_empty() && !SMALL.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    let there = |w: &String| heard.iter().any(|h| same(h, w) || w.chars().count() >= 4 && h.chars().count() >= 4 && (h.starts_with(w.as_str()) || w.starts_with(h.as_str())));
+    !steps.is_empty() && steps.iter().filter(|w| KEYS.contains(&w.as_str())).all(there) && steps.iter().filter(|w| there(w)).count() * 5 >= steps.len() * 3
+}
+
+/// Asks for the steps instead of keeping what the model made up.
+pub fn ask_for_steps(s: &mut Skill) {
+    let ar = crate::ollama::script_of(&s.name) == Some(crate::ollama::Language::Ar);
+    s.how.clear();
+    s.question = if ar { "كيف تسويها؟ قل لي الخطوات." } else { "How is it done? Tell me the steps." }.into();
+}
+
 pub fn read(raw: &str) -> Option<Skill> {
     let mut s: Skill = serde_json::from_str(raw.trim()).ok()?;
     for f in [&mut s.name, &mut s.place, &mut s.when, &mut s.how, &mut s.question] {
@@ -131,10 +157,10 @@ pub fn read(raw: &str) -> Option<Skill> {
     }
     if s.kind == "skill" && s.told == Some(false) {
         // Whatever stands there was made up
-        s.how.clear();
-        if s.question.is_empty() {
-            let ar = crate::ollama::script_of(&s.name) == Some(crate::ollama::Language::Ar);
-            s.question = if ar { "كيف تسويها؟ قل لي الخطوات." } else { "How is it done? Tell me the steps." }.into();
+        let asked = std::mem::take(&mut s.question);
+        ask_for_steps(&mut s);
+        if !asked.is_empty() {
+            s.question = asked;
         }
     }
     // A question beside complete steps is only the model filling the form
@@ -234,6 +260,17 @@ mod tests {
         }
         assert_eq!(own_words(None, "تعلم ان المتصفح المفضل عندي هو فايرفوكس").as_deref(), Some("المتصفح المفضل عندي هو فايرفوكس"));
         assert_eq!(own_words(None, "from now on, always close the old tab first").as_deref(), Some("from now on, always close the old tab first"));
+    }
+
+    #[test]
+    fn steps_nobody_said_are_not_kept() {
+        // From the memory of a real user: "learn this" after "close YouTube tab only"
+        let made_up = "1. Click the 'X' button on the YouTube tab to close it. 2. If needed, press Ctrl+T to open a new tab or use the browser's tab management to close only the YouTube tab.";
+        assert!(!said_by_user(made_up, "close the YouTube tab only. Learn this"));
+        assert!(!said_by_user("1. Press Enter.", "Learn this"));
+        assert!(said_by_user("1. Press 3. 2. Look at the ground. 3. Right click.", "to place wood press 3 then look at the ground and right click. Learn that"));
+        assert!(said_by_user("1. Press Ctrl+S. 2. Press Enter.", "you should press control S and then enter. Okay learn this"));
+        assert!(said_by_user("1. اضغط حرف M.", "عشان تكتم الصوت اضغط حرف M. تعلم هذي"));
     }
 
     #[test]

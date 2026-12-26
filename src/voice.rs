@@ -68,6 +68,11 @@ fn ensure_ascii_runtime_file(rel_or_abs: &str, subdir: &str) -> Result<String> {
     Ok(target_file.to_string_lossy().to_string())
 }
 
+/// The folder with whisper.dll, once it is installed.
+pub fn whisper_dir(bin: &str) -> Option<std::path::PathBuf> {
+    Path::new(&ensure_ascii_runtime_file(bin, "whisper").ok()?).parent().map(Path::to_path_buf)
+}
+
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -408,6 +413,42 @@ static LAST_VAD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static SPEC_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<(u64, Vec<u8>)>> =
     std::sync::OnceLock::new();
 
+/// One recording from the open microphone.
+pub struct Utterance {
+    pub wav: Vec<u8>,
+    /// The user was still talking when it became too long: the rest follows.
+    pub cut: bool,
+}
+
+/// Whisper takes in 30 s at once, and up to 0.9 s from before the first loud sound are added to this.
+const LONGEST_SPEECH_MS: u64 = 28_000;
+/// This much silence is enough after a command that needs nothing more.
+const SHORT_SILENCE_MS: u64 = 600;
+/// The utterance whose early transcription turned out to be such a command.
+static CLEAR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn heard_clear(gen: u64) {
+    CLEAR_GEN.store(gen, Ordering::SeqCst);
+}
+
+/// Whether the recording ends here, and if so whether in the middle of the speech. `clear` is only asked when it matters.
+fn ends(silent_ms: u64, speech_ms: u64, usual_ms: u64, clear: impl FnOnce() -> bool) -> Option<bool> {
+    if silent_ms >= usual_ms || (SHORT_SILENCE_MS..usual_ms).contains(&silent_ms) && clear() {
+        return Some(false);
+    }
+    (speech_ms >= LONGEST_SPEECH_MS).then_some(true)
+}
+
+#[test]
+fn long_speech_is_not_cut_and_clear_commands_do_not_wait() {
+    assert_eq!(ends(0, 12_000, 1000, || true), None);
+    assert_eq!(ends(0, LONGEST_SPEECH_MS, 1000, || true), Some(true));
+    assert_eq!(ends(1000, 3000, 1000, || false), Some(false));
+    assert_eq!(ends(640, 3000, 1000, || true), Some(false));
+    assert_eq!(ends(640, 3000, 1000, || false), None);
+    assert_eq!(ends(560, 3000, 1000, || true), None);
+}
+
 pub fn current_vad_gen() -> u64 {
     LAST_VAD_GEN.load(Ordering::SeqCst)
 }
@@ -418,7 +459,7 @@ pub fn set_speculative_sender(tx: tokio::sync::mpsc::UnboundedSender<(u64, Vec<u
 
 impl AudioRecorder {
     pub fn new(
-        vad_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        vad_tx: Option<tokio::sync::mpsc::UnboundedSender<Utterance>>,
         barge_in_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
         // Something short was said: it may be "stop", which does not wait for the end of the silence
         short_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
@@ -458,9 +499,12 @@ impl AudioRecorder {
                 let mut speech_ms: u64 = 0;
                 let mut short_sent = false;
                 let mut spec_sent = false;
+                let mut padded = false;
                 let mut speech_gen: u64 = 0;
                 // Nemotron listens along while the user is still talking
                 let mut along: Option<crate::nemotron::Live> = None;
+                // Silero listens along and tells speech from music
+                let mut ear: Option<crate::silero::Listen> = None;
                 let mut told = 0;
 
                 loop {
@@ -551,6 +595,7 @@ impl AudioRecorder {
                                     match open_res {
                                         Ok(()) => {
                                             al_enabled = true;
+                                            crate::silero::start_soon();
                                             al_flag.store(true, Ordering::Relaxed);
                                             preroll.clear();
                                             utterance.clear();
@@ -615,6 +660,7 @@ impl AudioRecorder {
                                 spec_sent = false;
                                 vh_flag.store(true, Ordering::Relaxed);
                                 utterance = std::mem::take(&mut preroll);
+                                ear = listen_along(sample_rate, &utterance);
                                 along = crate::nemotron::Live::begin(sample_rate).and_then(|mut l| l.feed(&utterance).then_some(l));
                                 silent_ms = 0;
                                 speech_ms = chunk_ms;
@@ -651,6 +697,7 @@ impl AudioRecorder {
                                     vh_flag.store(true, Ordering::Relaxed);
                                     utterance.clear();
                                     utterance.extend_from_slice(&preroll);
+                                    ear = listen_along(sample_rate, &utterance);
                                     along = crate::nemotron::Live::begin(sample_rate).and_then(|mut l| l.feed(&utterance).then_some(l));
                                     preroll.clear();
                                     silent_ms = 0;
@@ -664,6 +711,9 @@ impl AudioRecorder {
                             if along.as_mut().is_some_and(|l| !l.feed(&chunk)) {
                                 along = None;
                             }
+                            if let Some(e) = &mut ear {
+                                e.feed(&chunk);
+                            }
                             speech_ms += chunk_ms;
                             if rms < level * 0.72 {
                                 silent_ms += chunk_ms;
@@ -675,6 +725,7 @@ impl AudioRecorder {
                                 silent_ms = 0;
                                 short_sent = false;
                                 spec_sent = false;
+                                padded = false;
                             }
                             if silent_ms >= 250 && !short_sent && speech_ms - silent_ms.min(speech_ms) <= 1500 {
                                 short_sent = true;
@@ -698,8 +749,32 @@ impl AudioRecorder {
                                 }
                             }
 
-                            if silent_ms >= vad_silence_ms || speech_ms >= 12_000 {
+                            // The engine writes in blocks of half a second: some silence brings out the last word at once
+                            if silent_ms >= 380 && !padded {
+                                padded = true;
+                                if along.as_mut().is_some_and(|l| !l.feed(&vec![0.0; sample_rate as usize * 6 / 10])) {
+                                    along = None;
+                                }
+                            }
+                            // Only music or a fan: nothing to write down, and the own voice may go on
+                            if ear.as_ref().is_some_and(|e| e.no_speech()) {
+                                (in_speech, padded, loud_frames, silent_ms, speech_ms) = (false, false, 0, 0, 0);
+                                (ear, along) = (None, None);
+                                utterance.clear();
+                                vh_flag.store(false, Ordering::Relaxed);
+                                HOLD.store(0, Ordering::Relaxed);
+                                continue;
+                            }
+                            // Music goes on after the last word, so its loudness does not end the recording
+                            let quiet = ear.as_ref().map_or(0, |e| e.quiet_ms());
+                            let silent_for = if quiet >= vad_silence_ms { quiet } else { silent_ms };
+                            let clear = || {
+                                CLEAR_GEN.load(Ordering::SeqCst) == speech_gen
+                                    || along.as_ref().is_some_and(|l| crate::intent::is_clear_command(&crate::intent::fix_heard(&l.so_far())))
+                            };
+                            if let Some(cut) = ends(silent_for, speech_ms, vad_silence_ms, clear) {
                                 in_speech = false;
+                                padded = false;
                                 loud_frames = 0;
                                 vh_flag.store(false, Ordering::Relaxed);
                                 let captured = std::mem::take(&mut utterance);
@@ -711,7 +786,7 @@ impl AudioRecorder {
                                         if let Some(l) = along.take() {
                                             crate::nemotron::keep(wav.len(), l);
                                         }
-                                        let _ = tx.send(wav);
+                                        let _ = tx.send(Utterance { wav, cut });
                                     }
                                 }
                                 silent_ms = 0;
@@ -770,6 +845,12 @@ impl AudioRecorder {
             .map_err(|_| anyhow!("Audio recorder thread stopped"))?;
         rx.recv().map_err(|_| anyhow!("Audio recorder reply dropped"))?
     }
+}
+
+fn listen_along(rate: u32, begun: &[f32]) -> Option<crate::silero::Listen> {
+    let mut ear = crate::silero::Listen::begin(rate)?;
+    ear.feed(begun);
+    Some(ear)
 }
 
 /// Follows the room slowly upwards and quickly downwards, so that a word does not count as the room.
@@ -1221,7 +1302,8 @@ impl TtsEngine {
                                 play_wav_bytes_interruptible(wav, &int_clone)
                             })
                         };
-                        let played = if crate::supertonic::chosen() {
+                        let supertonic = crate::supertonic::chosen();
+                        let played: Result<()> = {
                             let (made, parts) = mpsc::channel::<Result<Vec<u8>>>();
                             let (text, stop, usual) = (&clean, &int_clone, &usual);
                             // The next sentence is made while this one is heard
@@ -1238,10 +1320,14 @@ impl TtsEngine {
                                         if let Some(s) = SPOKEN.lock().unwrap().as_mut() {
                                             s.1 = whole.text.lock().unwrap().0.clone();
                                         }
-                                        let wav = crate::supertonic::say(&part, lang == Language::Ar).or_else(|e| {
-                                            tracing::warn!("Supertonic failed ({e}), using the usual voice");
+                                        let wav = if supertonic {
+                                            crate::supertonic::say(&part, lang == Language::Ar).or_else(|e| {
+                                                tracing::warn!("Supertonic failed ({e}), using the usual voice");
+                                                usual(&part)
+                                            })
+                                        } else {
                                             usual(&part)
-                                        });
+                                        };
                                         made.send(wav).is_ok()
                                     });
                                 });
@@ -1253,8 +1339,6 @@ impl TtsEngine {
                                 }
                                 Ok(())
                             })
-                        } else {
-                            usual(&clean).and_then(&play)
                         };
                         if let Err(e) = played {
                             tracing::warn!("no voice: {e}");
@@ -1353,48 +1437,115 @@ impl TtsEngine {
     }
 }
 
+/// Piper with the voice already loaded: starting it for every reply took 1.1 s, a sentence alone takes 0.4.
+struct Piper {
+    child: Child,
+    input: std::process::ChildStdin,
+    /// The file each sentence was written to.
+    made: mpsc::Receiver<String>,
+    voice: (String, String),
+}
+
+static PIPER: Mutex<Option<Piper>> = Mutex::new(None);
+
+impl Drop for Piper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Piper {
+    fn start(bin: &str, model: &str) -> Result<Self> {
+        let bin_path = ensure_ascii_runtime_file(bin, "piper")?;
+        let model_path = ensure_ascii_runtime_file(model, "piper")?;
+        let mut cmd = Command::new(bin_path);
+        // It is told only names, never the path: that may contain letters it cannot open
+        cmd.current_dir(std::env::temp_dir())
+            .args(["--model", &model_path, "--json-input", "--output_dir", ".", "--quiet"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to spawn piper: {e}"))?;
+        end_with_app(&child);
+        let input = child.stdin.take().ok_or_else(|| anyhow!("no input"))?;
+        let output = child.stdout.take().ok_or_else(|| anyhow!("no output"))?;
+        let (tx, made) = mpsc::channel();
+        thread::spawn(move || {
+            for line in std::io::BufRead::lines(std::io::BufReader::new(output)).map_while(|l| l.ok()) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Piper { child, input, made, voice: (bin.into(), model.into()) })
+    }
+
+    fn say(&mut self, text: &str) -> Result<Vec<u8>> {
+        let name = format!("skyrust_tts_{}.wav", std::process::id());
+        let file = std::env::temp_dir().join(&name);
+        let _ = std::fs::remove_file(&file);
+        let line = serde_json::json!({ "text": text.split_whitespace().collect::<Vec<_>>().join(" "), "output_file": name });
+        writeln!(self.input, "{line}")?;
+        self.input.flush()?;
+        self.made.recv_timeout(Duration::from_secs(30)).map_err(|_| anyhow!("Piper did not answer"))?;
+        let bytes = std::fs::read(&file)?;
+        let _ = std::fs::remove_file(&file);
+        if bytes.len() < 100 {
+            return Err(anyhow!("Piper produced empty WAV"));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Loads the voice before it is needed.
+pub fn start_piper(bin: &str, model: &str) -> Result<()> {
+    let mut running = PIPER.lock().unwrap_or_else(|e| e.into_inner());
+    if running.is_none() {
+        *running = Some(Piper::start(bin, model)?);
+    }
+    Ok(())
+}
+
+pub fn stop_piper() {
+    PIPER.lock().unwrap_or_else(|e| e.into_inner()).take();
+}
+
 pub fn synthesize_piper_wav(piper_bin: &str, piper_model: &str, text: &str) -> Result<Vec<u8>> {
-    let bin_str = ensure_ascii_runtime_file(piper_bin, "piper")?;
-    let model_str = ensure_ascii_runtime_file(piper_model, "piper")?;
-    let bin_path = Path::new(&bin_str);
-
-    let tmp_wav = std::env::temp_dir().join(format!("skyrust_tts_{}.wav", std::process::id()));
-    let mut cmd = Command::new(bin_path);
-    if let Some(parent) = bin_path.parent() {
-        cmd.current_dir(parent);
+    let mut running = PIPER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = anyhow!("Piper did not start");
+    // It may have ended since the last sentence
+    for _ in 0..2 {
+        if running.as_ref().is_none_or(|p| p.voice.0 != piper_bin || p.voice.1 != piper_model) {
+            *running = Some(Piper::start(piper_bin, piper_model)?);
+        }
+        match running.as_mut().map(|p| p.say(text)) {
+            Some(Ok(wav)) => return Ok(wav),
+            Some(Err(e)) => last = e,
+            None => {}
+        }
+        *running = None; // a late answer would be taken for the next sentence
     }
-    cmd.args([
-        "--model",
-        &model_str,
-        "--output_file",
-        &tmp_wav.to_string_lossy(),
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+    Err(last)
+}
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to spawn piper: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
-        stdin.write_all(b"\n")?;
-        stdin.flush()?;
-    } // drop closes stdin immediately so Piper never hangs on Windows!
-
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("Piper exited with {}: {stderr}", output.status));
-    }
-
-    let bytes = std::fs::read(&tmp_wav)?;
-    let _ = std::fs::remove_file(&tmp_wav);
-    if bytes.len() < 100 {
-        return Err(anyhow!("Piper produced empty WAV"));
-    }
-    Ok(bytes)
+/// Really speaks with the installed voice, twice, and once more after the program was ended.
+#[test]
+#[ignore]
+fn piper_stays_loaded() {
+    let (bin, model) = ("runtime/piper/piper.exe", "runtime/piper/ar_JO-kareem-medium.onnx");
+    let long = synthesize_piper_wav(bin, model, "فتحت لك المتصفح\nوشغلت الفيديو \"الأول\".").unwrap();
+    let id = PIPER.lock().unwrap().as_ref().unwrap().child.id();
+    let started = Instant::now();
+    let short = synthesize_piper_wav(bin, model, "تم.").unwrap();
+    println!("## {} ms", started.elapsed().as_millis());
+    assert!(long.len() > short.len() && Decoder::new_wav(Cursor::new(short)).is_ok());
+    assert_eq!(PIPER.lock().unwrap().as_ref().unwrap().child.id(), id);
+    let _ = PIPER.lock().unwrap().as_mut().unwrap().child.kill();
+    assert!(synthesize_piper_wav(bin, model, "تم.").is_ok());
+    stop_piper();
 }
 
 pub fn play_wav_bytes_interruptible(wav_bytes: Vec<u8>, cancel: &AtomicBool) -> Result<()> {
@@ -1419,7 +1570,7 @@ pub fn play_wav_bytes_interruptible(wav_bytes: Vec<u8>, cancel: &AtomicBool) -> 
         }
         // Longer than the longest recording means that nobody will decide it any more
         let since = HOLD.load(Ordering::Relaxed);
-        let wait = since > 0 && clock().saturating_sub(since) < 13_000;
+        let wait = since > 0 && clock().saturating_sub(since) < LONGEST_SPEECH_MS + 2_000;
         if wait != sink.is_paused() {
             if wait { sink.pause() } else { sink.play() }
         }
@@ -1537,6 +1688,18 @@ pub fn patch_piper_phoneme_json(json_path: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+const WHISPER_ZIP: &str = "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip";
+const WHISPER_TURBO: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin";
+const WHISPER_SMALL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin";
+const PIPER_ZIP: &str = "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip";
+const PIPER_VOICE: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/6992629d6fdfcf57cbf19cae34e747a532a390f6/ar/ar_JO/kareem/medium/ar_JO-kareem-medium.onnx";
+const PIPER_VOICE_JSON: &str = "https://huggingface.co/rhasspy/piper-voices/resolve/6992629d6fdfcf57cbf19cae34e747a532a390f6/ar/ar_JO/kareem/medium/ar_JO-kareem-medium.onnx.json";
+
+#[cfg(test)]
+pub fn urls() -> Vec<String> {
+    [WHISPER_ZIP, WHISPER_TURBO, WHISPER_SMALL, PIPER_ZIP, PIPER_VOICE, PIPER_VOICE_JSON, crate::trusted::OLLAMA].map(String::from).to_vec()
+}
+
 /// Downloads and extracts any missing Arabic voice runtimes (Whisper.cpp + small Arabic model
 /// + Piper TTS + ar_JO-kareem-medium voice) with smooth progress updates.
 pub async fn download_voice_runtimes<F>(
@@ -1576,11 +1739,11 @@ where
 
     let turbo = cfg.whisper_model.contains("large-v3-turbo");
     let urls: Vec<String> = [
-        (need_whisper_bin, "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"),
-        (need_whisper_model && turbo, "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"),
-        (need_whisper_model && !turbo, "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"),
-        (need_piper_bin, "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip"),
-        (need_piper_model, "https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium/ar_JO-kareem-medium.onnx"),
+        (need_whisper_bin, WHISPER_ZIP),
+        (need_whisper_model && turbo, WHISPER_TURBO),
+        (need_whisper_model && !turbo, WHISPER_SMALL),
+        (need_piper_bin, PIPER_ZIP),
+        (need_piper_model, PIPER_VOICE),
     ]
     .into_iter()
     .filter(|u| u.0)
@@ -1593,7 +1756,7 @@ where
         on_progress(2, "جاري تنزيل محرك Whisper.cpp...".to_string());
         download_file_with_progress(
             &client,
-            "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
+            WHISPER_ZIP,
             &zip_path,
             2,
             14,
@@ -1609,12 +1772,12 @@ where
     if need_whisper_model {
         let (url, label) = if cfg.whisper_model.contains("large-v3-turbo") {
             (
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+                WHISPER_TURBO,
                 "تنزيل نموذج الصوت العربي (large-v3-turbo)",
             )
         } else {
             (
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
+                WHISPER_SMALL,
                 "تنزيل نموذج الصوت العربي السريع (small)",
             )
         };
@@ -1627,7 +1790,7 @@ where
         on_progress(62, "جاري تنزيل محرك النطق العربي Piper TTS...".to_string());
         download_file_with_progress(
             &client,
-            "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip",
+            PIPER_ZIP,
             &zip_path,
             62,
             14,
@@ -1643,7 +1806,7 @@ where
     if need_piper_model {
         download_file_with_progress(
             &client,
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium/ar_JO-kareem-medium.onnx",
+            PIPER_VOICE,
             piper_model,
             78,
             18,
@@ -1654,7 +1817,7 @@ where
         let json_path = Path::new(&format!("{}.json", cfg.piper_model)).to_path_buf();
         download_file_with_progress(
             &client,
-            "https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium/ar_JO-kareem-medium.onnx.json",
+            PIPER_VOICE_JSON,
             &json_path,
             96,
             2,
@@ -1686,7 +1849,7 @@ where
         &client,
         // Another address, for a mirror or a test
         &std::env::var("SKYRUST_OLLAMA_ZIP")
-            .unwrap_or_else(|_| "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip".into()),
+            .unwrap_or_else(|_| crate::trusted::OLLAMA.into()),
         &zip,
         1,
         91,
@@ -1731,6 +1894,7 @@ where
         return Err(anyhow!("فشل التنزيل ({}) من {url}", resp.status()));
     }
     let total = resp.content_length().unwrap_or(0);
+    let mut check = crate::trusted::Check::new(url);
     let tmp = dst.with_extension("part");
     let mut file = std::fs::File::create(&tmp)?;
     let mut downloaded: u64 = 0;
@@ -1738,6 +1902,7 @@ where
 
     while let Some(chunk) = resp.chunk().await? {
         file.write_all(&chunk)?;
+        check.add(&chunk);
         downloaded += chunk.len() as u64;
         crate::meter::file(url, downloaded, total);
         if total > 0 {
@@ -1751,6 +1916,10 @@ where
     }
     file.flush()?;
     drop(file);
+    if let Err(e) = check.is_right(url) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     std::fs::rename(&tmp, dst)?;
     Ok(())
 }

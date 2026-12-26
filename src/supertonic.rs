@@ -13,7 +13,7 @@ use std::time::Duration;
 pub const FLAG: &str = "--speak-supertonic";
 const DLL: &str = "sherpa-onnx-c-api.dll";
 const ENGINE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release.tar.bz2";
-const MODEL: &str = "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/main";
+const MODEL: &str = "https://huggingface.co/csukuangfj2/sherpa-onnx-supertonic-3-tts-int8-2026-05-11/resolve/cca5a0e6c96e1d2c720986bf7e75fcc81dee3ae4";
 /// With their sizes, so that half a download is noticed.
 const FILES: [(&str, u64); 7] = [
     ("tts.json", 8_253),
@@ -147,6 +147,11 @@ fn read_part(from: &mut impl Read) -> std::io::Result<(bool, Vec<u8>)> {
     let mut b = vec![0; (u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize).min(1 << 27)];
     from.read_exact(&mut b)?;
     Ok((head[0] == 1, b))
+}
+
+#[cfg(test)]
+pub fn urls() -> Vec<String> {
+    FILES.iter().map(|f| format!("{MODEL}/{}", f.0)).chain([ENGINE.to_string()]).collect()
 }
 
 pub async fn download<F: FnMut(u8, String)>(mut on_progress: F) -> Result<()> {

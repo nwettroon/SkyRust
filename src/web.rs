@@ -21,6 +21,30 @@ pub struct WebCtx {
     pub recorder: AudioRecorder,
 }
 
+/// Any page in the browser can send requests to 127.0.0.1. Only the page served here may, and programs, which name no
+/// origin. The host is checked as well: a foreign name can be made to point to this PC.
+fn is_own_request(path: &str, headers: &axum::http::HeaderMap) -> bool {
+    let read = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("?").to_ascii_lowercase());
+    let host = read("host");
+    let bare = |h: &str| h.rsplit_once(':').filter(|p| p.1.chars().all(|c| c.is_ascii_digit())).map_or(h, |p| p.0).to_string();
+    if host.as_deref().is_some_and(|h| !matches!(bare(h).as_str(), "127.0.0.1" | "localhost" | "[::1]")) {
+        return false;
+    }
+    if let Some(from) = read("origin") {
+        return host.is_some_and(|h| from == format!("http://{h}"));
+    }
+    // Pictures and links from a foreign page carry no origin
+    path == "/" || !matches!(read("sec-fetch-site").as_deref(), Some("cross-site" | "same-site"))
+}
+
+async fn only_own(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if is_own_request(req.uri().path(), req.headers()) {
+        next.run(req).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
 pub fn build_router(ctx: WebCtx) -> Router {
     let router = Router::new();
     // Debug builds can be tested with a recorded command instead of a microphone
@@ -101,6 +125,7 @@ pub fn build_router(ctx: WebCtx) -> Router {
         .route("/api/cursor/test", post(api_cursor_test))
         .route("/api/voice/always-listen", post(api_always_listen))
         .route("/api/ptt/toggle", post(api_ptt_toggle))
+        .layer(axum::middleware::from_fn(only_own))
         .with_state(ctx)
 }
 
@@ -1254,6 +1279,9 @@ pub async fn pretranscribe_speculative(state: Arc<AppState>, gen: u64, wav_16k: 
 
     if let Some((heard, ms)) = result {
         if crate::voice::current_vad_gen() == gen {
+            if crate::intent::is_clear_command(&crate::intent::fix_heard(&heard)) {
+                crate::voice::heard_clear(gen);
+            }
             let _ = tx.send(Some((heard, ms)));
         }
     }
@@ -1457,6 +1485,32 @@ mod tests {
         assert!(matches_spec_gen(7, 7, std::time::Duration::from_millis(900)));
         assert!(!matches_spec_gen(7, 8, std::time::Duration::from_millis(200)));
         assert!(!matches_spec_gen(7, 7, std::time::Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn foreign_pages_are_refused() {
+        let ask = |path: &str, list: &[(&'static str, &str)]| {
+            let mut h = axum::http::HeaderMap::new();
+            for (k, v) in list {
+                h.insert(*k, v.parse().unwrap());
+            }
+            is_own_request(path, &h)
+        };
+        // The window of the app, another copy of it, and the page itself
+        assert!(ask("/api/stop", &[("host", "127.0.0.1:7860")]));
+        assert!(ask("/api/stop", &[]));
+        assert!(ask("/api/stop", &[("host", "127.0.0.1:7860"), ("origin", "http://127.0.0.1:7860"), ("sec-fetch-site", "same-origin")]));
+        assert!(ask("/api/stop", &[("host", "localhost:7860"), ("origin", "http://localhost:7860")]));
+        assert!(ask("/api/screen", &[("host", "127.0.0.1:7860"), ("sec-fetch-site", "same-origin")]));
+        assert!(ask("/", &[("host", "127.0.0.1:7860"), ("sec-fetch-site", "cross-site")]));
+        // Another site, a site in a sandbox, another program's page on this PC, a name that was pointed here
+        assert!(!ask("/api/quit", &[("host", "127.0.0.1:7860"), ("origin", "https://evil.example")]));
+        assert!(!ask("/api/quit", &[("host", "127.0.0.1:7860"), ("origin", "null")]));
+        assert!(!ask("/api/quit", &[("host", "127.0.0.1:7860"), ("origin", "http://127.0.0.1:3000")]));
+        assert!(!ask("/api/screen", &[("host", "127.0.0.1:7860"), ("sec-fetch-site", "cross-site")]));
+        assert!(!ask("/api/screen", &[("host", "evil.example:7860")]));
+        assert!(!ask("/", &[("host", "127.0.0.1.evil.example")]));
+        assert!(!ask("/", &[("host", "evil.example:127.0.0.1")]));
     }
 
     #[test]

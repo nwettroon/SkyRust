@@ -213,8 +213,15 @@ fn all_resolved_llama_models() -> Vec<ResolvedLlamaModel> {
 
 /// Official llama.cpp build this app was checked with.
 const ENGINE_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b13638";
-const LFM_URL: &str = "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/main";
+const LFM_URL: &str = "https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/d508b88f08a5b4286f2d2805a6a8d69a0ff44c72";
 pub const QWEN_OMNI: &str = "hf.co/mradermacher/Qwen2.5-Omni-7B-GGUF:Q4_K_M";
+
+#[cfg(test)]
+pub fn urls() -> Vec<String> {
+    let zips = ["cudart-llama-bin-win-cuda-12.4-x64.zip", "llama-b13638-bin-win-cuda-12.4-x64.zip", "llama-b13638-bin-win-vulkan-x64.zip"];
+    let files = ["mmproj-LFM3-Omni-2B-Q8_0.gguf", "LFM3-Omni-2B-Q8_0.gguf", "LFM3-Omni-2B-Q4_K_M.gguf"];
+    zips.iter().map(|z| format!("{ENGINE_URL}/{z}")).chain(files.iter().map(|f| format!("{LFM_URL}/{f}"))).collect()
+}
 
 /// Everything one live model needs: the engine (first time only) and its files.
 pub async fn install_live_model<F>(

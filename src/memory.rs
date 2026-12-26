@@ -309,14 +309,7 @@ pub fn extract_explicit_memory(input: &str) -> Option<String> {
 }
 
 fn now_stamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let local = secs + 3 * 3600;
-    let h = (local / 3600) % 24;
-    let m = (local / 60) % 60;
-    format!("{h:02}:{m:02}")
+    crate::logger::now_hms()[..5].to_string()
 }
 
 #[cfg(test)]

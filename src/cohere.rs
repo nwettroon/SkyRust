@@ -14,7 +14,7 @@ pub const FLAG: &str = "--hear-cohere";
 const DLL: &str = "transcribe.dll";
 const ENGINE: &str = "https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz";
 const MODEL: &str = "cohere-transcribe-arabic-07-2026-Q4_K_M.gguf";
-const MODEL_AT: &str = "https://huggingface.co/handy-computer/cohere-transcribe-arabic-07-2026-gguf/resolve/main";
+const MODEL_AT: &str = "https://huggingface.co/handy-computer/cohere-transcribe-arabic-07-2026-gguf/resolve/11a54d6895f94cce78d0ece142b8e552e7822539";
 const MODEL_SIZE: u64 = 1558162848;
 
 struct Helper {
@@ -150,6 +150,11 @@ fn read_answer(from: &mut impl Read) -> std::io::Result<Result<String, String>> 
     from.read_exact(&mut b)?;
     let text = String::from_utf8_lossy(&b).into_owned();
     Ok(if head[0] == 1 { Ok(text) } else { Err(text) })
+}
+
+#[cfg(test)]
+pub fn urls() -> Vec<String> {
+    vec![ENGINE.into(), format!("{MODEL_AT}/{MODEL}")]
 }
 
 pub async fn download<F: FnMut(u8, String)>(mut on_progress: F) -> Result<()> {

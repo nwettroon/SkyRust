@@ -11,12 +11,12 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SERVER: &str = "sherpa-onnx-online-websocket-server.exe";
 const ENGINE: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MD-Release.tar.bz2";
-const MODEL: &str = "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25/resolve/main";
+const MODEL: &str = "https://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25/resolve/52056fdc070914a48dcd68b31b44d6a6f5b85902";
 /// With their sizes, so that half a download is noticed.
 const FILES: [(&str, u64); 4] =
     [("tokens.txt", 8_952), ("joiner.int8.onnx", 1_735_862), ("decoder.int8.onnx", 7_257_753), ("encoder.int8.onnx", 652_916_849)];
@@ -74,6 +74,11 @@ pub fn stop() {
     }
 }
 
+#[cfg(test)]
+pub fn urls() -> Vec<String> {
+    FILES.iter().map(|f| format!("{MODEL}/{}", f.0)).chain([ENGINE.to_string()]).collect()
+}
+
 pub async fn download<F: FnMut(u8, String)>(mut on_progress: F) -> Result<()> {
     let d = dir();
     std::fs::create_dir_all(&d)?;
@@ -114,6 +119,8 @@ pub async fn download<F: FnMut(u8, String)>(mut on_progress: F) -> Result<()> {
 pub struct Live {
     out: TcpStream,
     heard: mpsc::Receiver<String>,
+    /// What it wrote until now.
+    now: Arc<Mutex<String>>,
     rate: u32,
     rest: Vec<f32>,
 }
@@ -137,10 +144,16 @@ impl Live {
         .ok()?;
         let input = out.try_clone().ok()?;
         let (tx, heard) = mpsc::channel();
+        let now = Arc::new(Mutex::new(String::new()));
+        let shown = now.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(listen(input).unwrap_or_default());
+            let _ = tx.send(listen(input, &shown).unwrap_or_default());
         });
-        Some(Live { out, heard, rate, rest: Vec::new() })
+        Some(Live { out, heard, now, rate, rest: Vec::new() })
+    }
+
+    pub fn so_far(&self) -> String {
+        self.now.lock().unwrap().clone()
     }
 
     /// Sound as it comes in. Sent in blocks of 0.3 s, which also keeps the sampling points in step.
@@ -198,7 +211,7 @@ fn frame(kind: u8, data: &[u8]) -> Vec<u8> {
 }
 
 /// Collects what the engine writes until it says it is done. After a pause it starts a new piece.
-fn listen(input: TcpStream) -> Result<String> {
+fn listen(input: TcpStream, now: &Mutex<String>) -> Result<String> {
     let mut input = std::io::BufReader::new(input);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -233,6 +246,7 @@ fn listen(input: TcpStream) -> Result<String> {
             break;
         }
         note(&mut pieces, &data);
+        *now.lock().unwrap() = pieces.values().cloned().collect::<Vec<_>>().join(" ");
     }
     Ok(pieces.into_values().collect::<Vec<_>>().join(" "))
 }

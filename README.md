@@ -99,7 +99,7 @@ Known commands never wait for the model. For the rest, the names of buttons come
 
 | Where | What |
 |---|---|
-| `src/agent.rs` | Carries out tasks |
+| `src/agent.rs`, `src/agent/` | Carries out tasks |
 | `src/brain.rs`, `src/brain.txt` | Turns words into steps |
 | `src/sense.rs`, `src/message.rs` | Checks what the model said |
 | `src/uia.rs`, `src/target.rs` | Finds things on the screen |
@@ -120,6 +120,6 @@ cargo build --release
 
 ## Built with
 
-[Ollama](https://ollama.com), [Qwen3-VL](https://github.com/QwenLM/Qwen3-VL), [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [Piper](https://github.com/rhasspy/piper), Nemotron, Supertonic and [iced](https://github.com/iced-rs/iced). They have licences of their own.
+[Ollama](https://ollama.com), [Qwen3-VL](https://github.com/QwenLM/Qwen3-VL), [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [Piper](https://github.com/rhasspy/piper), [Silero VAD](https://github.com/snakers4/silero-vad), Nemotron, Supertonic and [iced](https://github.com/iced-rs/iced). They have licences of their own.
 
 Found a problem? [Open an issue](../../issues) and write what you said and what happened.

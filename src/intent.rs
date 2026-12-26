@@ -1824,6 +1824,34 @@ fn is_dangling(text: &str) -> bool {
         )
 }
 
+/// A short command that is whole as it stands and does no harm if something was still to come: volume, pause, scrolling,
+/// a key, "open Discord". Closing, searching and typing are not among them, their last words change what is meant.
+pub fn is_clear_command(text: &str) -> bool {
+    const OPEN_ENDED: &[&str] = &[
+        "and", "then", "after", "the", "a", "new", "tab", "video", "file", "folder", "page", "window", "link", "app", "program", "game", "website", "called", "named", "it", "this", "that",
+        "my", "to", "in", "on", "و", "ثم", "بعدين", "تبويب", "فيديو", "الفيديو", "ملف", "الملف", "مجلد", "المجلد", "صفحه", "الصفحه", "رابط", "الرابط", "لعبه", "اللعبه", "برنامج", "البرنامج",
+        "تطبيق", "موقع", "الموقع", "في", "علي", "هذا", "هذي", "لي",
+    ];
+    let t = words(text);
+    if t.is_empty() || t.len() > 7 || is_dangling(text) || is_leading_fragment(text) || is_question(text) || crate::plan::joined(text) {
+        return false;
+    }
+    if matches!(t[0].norm.as_str(), "open" | "افتح") {
+        return (2..=4).contains(&t.len()) && !t[1..].iter().any(|w| OPEN_ENDED.contains(&w.norm.as_str()) || VERBS.contains(&w.norm.as_str()));
+    }
+    use crate::system::Request;
+    if let Some(r) = crate::system::parse(text) {
+        return matches!(r, Request::Volume(_) | Request::Mute(_) | Request::Brightness(_) | Request::Play(_) | Request::VideoVolume(_) | Request::VideoUnmute);
+    }
+    let harmless = |k: &str| !matches!(k.to_lowercase().as_str(), "w" | "f4" | "delete" | "del" | "ctrl" | "alt" | "shift" | "win" | "enter");
+    fast_command(text, "Google Chrome").is_some_and(|p| match p.actions.as_slice() {
+        [Action::Scroll { .. }] => true,
+        [Action::KeyPress { key }] => harmless(key),
+        [Action::Hotkey { keys }] => keys.last().is_some_and(|k| harmless(k)),
+        _ => false,
+    })
+}
+
 #[derive(Debug, PartialEq)]
 pub enum VoiceDecision {
     Run(String),
@@ -1882,6 +1910,19 @@ mod tests {
             ("open YouTube", "open YouTube"),
         ] {
             assert_eq!(strip_opening(s), want);
+        }
+    }
+
+    #[test]
+    fn only_whole_harmless_commands_end_the_silence_early() {
+        for s in ["volume up", "mute", "scroll down", "pause the video", "open Discord", "open YouTube", "go back", "افتح يوتيوب", "انزل تحت", "ارفع الصوت"] {
+            assert!(is_clear_command(s), "{s}");
+        }
+        for s in [
+            "close YouTube", "close the tab", "open", "open the", "open the video", "open YouTube and", "open YouTube and search for cats", "search for cats", "type hello", "I want you to open",
+            "press control", "press enter", "delete", "what is this", "", "سكر يوتيوب", "اكتب مرحبا", "افتح الفيديو", "uninstall Discord",
+        ] {
+            assert!(!is_clear_command(s), "{s}");
         }
     }
 
