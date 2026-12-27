@@ -28,7 +28,7 @@ static FOUND: Mutex<Option<HashMap<String, Fit>>> = Mutex::new(None);
 
 fn found<T>(f: impl FnOnce(&mut HashMap<String, Fit>) -> T) -> T {
     let mut all = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    f(all.get_or_insert_with(|| std::fs::read_to_string(FILE).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()))
+    f(all.get_or_insert_with(|| crate::keep::load(FILE).unwrap_or_default()))
 }
 
 /// Measured on 16 requests, usual order against the picture first: Owl 4B 14 and 15, Holo 12 and 14, qwen3-vl 14 and 14,
@@ -65,9 +65,7 @@ pub fn save(model: &str, fit: Fit) {
     found(|all| {
         all.insert(model.to_lowercase(), fit);
         if let Ok(s) = serde_json::to_string_pretty(all) {
-            if let Err(e) = std::fs::write(FILE, s) {
-                tracing::warn!("could not save {FILE}: {e}");
-            }
+            crate::keep::save_or_say(FILE, &s);
         }
     });
 }

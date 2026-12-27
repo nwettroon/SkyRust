@@ -11,6 +11,7 @@ pub(super) async fn run_single_task(
     ctx: TaskCtx,
 ) -> bool {
     let free = mode == AgentMode::Desktop && crate::ollama::is_free();
+    crate::danger::job(goal);
     // "What is on my screen?" must be answered; in desktop mode the model starts clicking instead
     let mode = if mode == AgentMode::Desktop && !free && pending_audio_wav.is_none() && is_question(goal) {
         AgentMode::Ask
@@ -61,7 +62,28 @@ pub(super) async fn run_single_task(
         history.push(format!("Earlier, already finished (do NOT repeat): {before}"));
     }
 
-    if desktop && !free && state.config.fast_commands && pending_audio_wav.is_none() {
+    // The same command was done before from here: the same way again, with a look before and after every press
+    let (mut trail, mut midway) = (crate::ways::Notes::default(), false);
+    if desktop && pending_audio_wav.is_none() {
+        match known_way(state, my_gen, goal).await {
+            Went::None => {}
+            Went::Cancelled => return false,
+            Went::Whole => {
+                if !crate::danger::is_held() {
+                    answer(state, init_lang, "تم.".into(), "Done.".into()).await;
+                }
+                return true;
+            }
+            Went::Part(done, why, gone) => {
+                history.push(told(&done, &why));
+                midway = true;
+                // One notice in the way does not make the old way a bad one
+                trail = if gone { crate::ways::Notes::after(done) } else { crate::ways::Notes::not_kept() };
+            }
+        }
+    }
+
+    if desktop && !free && !midway && state.config.fast_commands && pending_audio_wav.is_none() {
         match try_direct(state, my_gen, goal, init_lang, goal_urgency, &mut exec, ctx.chain.is_some()).await {
             Direct::Finished(ok) => return ok,
             Direct::Unconfirmed => {
@@ -90,7 +112,7 @@ pub(super) async fn run_single_task(
     // The size every other request has: with its own one Ollama loaded the model again, and once more for the next request
     let plan_ctx = {
         let size = state.ctx_beside_live(state.inner.read().await.kv_cache_tokens);
-        if size == 0 { 4096 } else { size.clamp(2048, 16384) }
+        if size == 0 { 4096 } else { crate::llama_rt::size(size) }
     };
     let use_llama_rt = state.live_acts() || (pending_audio_wav.is_some() && state.llama_mode_flag.load(Ordering::Relaxed));
     if !use_llama_rt {
@@ -193,6 +215,10 @@ pub(super) async fn run_single_task(
         if state.stop_flag.load(Ordering::Relaxed)
             || state.task_gen.load(Ordering::SeqCst) != my_gen
         {
+            break;
+        }
+        // What cannot be taken back is asked about at the end of the whole command
+        if crate::danger::is_held() {
             break;
         }
 
@@ -572,12 +598,21 @@ pub(super) async fn run_single_task(
         // Exact element positions from Windows, so the model does not have to estimate them
         let mut spots: Vec<crate::history::Spot> = Vec::new();
         let mut som_legend: Option<String> = None;
+        let mut bare = desktop;
         let elements = if desktop {
             let mut windows =
                 read_windows_within(3, Duration::from_millis(300), Duration::from_millis(900))
                     .await
                     .into_iter();
-            windows.next().and_then(|mut front| {
+            let here = tokio::task::spawn_blocking(where_now).await.unwrap_or_default();
+            let front = windows.next();
+            if front.is_none() {
+                // Nothing could be read: a press now has no name
+                trail.sees(crate::ways::Place::default(), &[]);
+            }
+            front.and_then(|mut front| {
+                trail.sees(here, &front.items);
+                bare = crate::reader::wanted(&front.items) && front.unnamed.len() < 3;
                 // The PC depends on its Wi-Fi: nothing the model decides may press that switch
                 let network = |i: &&crate::uia::UiItem| {
                     let n = i.name.to_lowercase();
@@ -630,6 +665,17 @@ pub(super) async fn run_single_task(
             (Some(e), Some(l)) => Some(format!("{e}\n{l}")),
             (None, Some(l)) => Some(l),
             (e, None) => e,
+        };
+        // A program that names nothing, like a game or a drawing: Windows reads the words on the picture
+        let read = if bare {
+            let (jpeg, monitor) = (frame.jpeg_bytes.clone(), frame.monitor);
+            tokio::task::spawn_blocking(move || crate::reader::things(&jpeg, monitor)).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let elements = match (elements, crate::reader::describe(&read)) {
+            (Some(e), Some(r)) => Some(format!("{e}\n{r}")),
+            (e, r) => e.or(r),
         };
         // Where the program ends: what lies outside belongs to something else
         let elements = match crate::uia::front_box().filter(|_| desktop) {
@@ -1129,6 +1175,7 @@ pub(super) async fn run_single_task(
         let ExecReport {
             last_click,
             summaries,
+            ran,
             dropped,
             submitted_search,
             opened_file,
@@ -1155,6 +1202,7 @@ pub(super) async fn run_single_task(
 
         // 4. See what the actions really did before deciding anything else
         let mut last_diff: Option<f32> = None;
+        let mut page_stuck = false;
         if desktop && !summaries.is_empty() {
             let mut change = 0.0;
             // A folder or program window can take longer to appear than a page reaction
@@ -1178,8 +1226,29 @@ pub(super) async fn run_single_task(
             if change == 0.0 && front_before.is_some() && front_window() != front_before {
                 change = 0.1;
             }
+            // A video that plays beside it is no sign that the page went on
+            if let Some(up) = only_scrolls(&model_resp.actions).filter(|_| summaries.iter().all(|s| s.starts_with("scroll"))) {
+                let before = crate::shift::Grey::read(&frame.jpeg_bytes);
+                let moved = match before {
+                    Some(b) => page_moved(state, my_gen, b, (target_w, target_h), up).await,
+                    None => None,
+                };
+                match moved {
+                    Some(true) => change = change.max(0.1),
+                    Some(false) => {
+                        change = 0.0;
+                        page_stuck = true;
+                    }
+                    None => {}
+                }
+            }
+            if let Some(up) = only_scrolls(&model_resp.actions).filter(|_| page_stuck && model_resp.done) {
+                let (ar, en) = did_not_move(up);
+                answer(state, lang, ar, en).await;
+            }
             last_diff = Some(change);
             exec.guard.set_effect(change > 0.0);
+            trail.did(&ran, change > 0.0 || ran.iter().any(|a| matches!(a, Action::TypeText { .. })));
             no_effect_streak = if change > 0.0 { 0 } else { no_effect_streak + 1 };
         }
 
@@ -1390,6 +1459,8 @@ pub(super) async fn run_single_task(
                     "WARNING: you already did {}. It was NOT repeated. If the goal is achieved, set \"done\": true. Otherwise do the NEXT different action.",
                     unique_join(&dropped)
                 ));
+            } else if page_stuck {
+                notes.push("WARNING: the page did not move. It may be at its end, or the mouse was not over the part that scrolls. Do not scroll the same way there again.".to_string());
             } else if last_diff == Some(0.0) {
                 if let (true, Some(missed_pt)) = (no_effect_streak == 1, last_click) {
                     if let Some(refined) = refine_missed_click_zoom(
@@ -1517,6 +1588,10 @@ pub(super) async fn run_single_task(
         learn_alone(state, my_gen, goal.to_string(), trace);
     }
 
+    if desktop && completed_cleanly && !crate::danger::is_held() && !is_cancelled(state, my_gen) {
+        keep_way(state, my_gen, goal, trail).await;
+    }
+
     // Stop background live vision capture so idle CPU stays ~0%
     state.live_vision.configure(false, 1280, 720, 85, false, false);
 
@@ -1571,7 +1646,7 @@ pub(super) async fn refine_missed_click_zoom(
         let msgs = serde_json::json!([{ "role": "user", "content": prompt, "images": [crop_b64] }]);
         let raw = state
             .ollama
-            .say(model, &msgs, Some(&schema), kv.clamp(2048, 16384))
+            .say(model, &msgs, Some(&schema), crate::llama_rt::size(kv))
             .await
             .ok()?;
         serde_json::from_str::<serde_json::Value>(raw.trim()).ok()?

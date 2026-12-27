@@ -16,7 +16,7 @@ pub(super) async fn play_world(state: &Arc<AppState>, my_gen: u64, job: &crate::
     }
     let (ctx, speed) = {
         let g = state.inner.read().await;
-        (g.kv_cache_tokens.clamp(2048, 16384), g.cursor_speed)
+        (crate::llama_rt::size(g.kv_cache_tokens), g.cursor_speed)
     };
     let pixels = if live { crate::llama_rt::live_in_pixels() } else { crate::px::answers_in_pixels(model) };
     let schema = if pixels { crate::px::schema(answer_schema(), (w, h)) } else { answer_schema() };

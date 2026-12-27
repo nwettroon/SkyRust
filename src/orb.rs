@@ -21,7 +21,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect,
     LoadCursorW, PeekMessageW, TranslateMessage, RegisterClassW, SetWindowDisplayAffinity, SetWindowLongW,
     SetWindowPos, ShowWindow, SystemParametersInfoW, UpdateLayeredWindow, GWL_EXSTYLE,
     HWND_TOPMOST, IDC_HAND, MSG, PM_REMOVE, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -48,6 +48,10 @@ static REPLY: Mutex<Option<(String, u64)>> = Mutex::new(None);
 /// Shows a reply inside the bar. False when the bar is not on screen, so the caller can show it
 /// somewhere else.
 pub fn show_reply(text: &str, ms: u64) -> bool {
+    // The bar has unfolded with the question itself
+    if is_enabled() && crate::agent::danger_question().is_some() {
+        return true;
+    }
     if !is_enabled() || !appwin::bar_wanted() {
         return false;
     }
@@ -138,6 +142,52 @@ impl Panel {
     }
 }
 static ENABLED: AtomicBool = AtomicBool::new(true);
+
+// The two buttons under a question, at 100% display scale
+const ASK_H: f32 = 48.0;
+const ASK_W: f32 = 104.0;
+const ASK_GAP: f32 = 12.0;
+/// A question with its buttons is unfolded and takes clicks.
+static ASKING: AtomicBool = AtomicBool::new(false);
+/// What was pressed under it: 1 yes, 2 no.
+static ANSWER: AtomicI32 = AtomicI32::new(0);
+
+/// The buttons under a question, "yes" on the side where reading begins.
+struct Ask {
+    yes: Panel,
+    no: Panel,
+    arabic: bool,
+    /// Seconds since it came up.
+    time: f32,
+    /// The button under the mouse.
+    under: Option<bool>,
+}
+
+impl Ask {
+    unsafe fn new(arabic: bool, scale: f32) -> Ask {
+        let label = |text: &str| Panel { shown: 1000.0, ..Panel::new(text, scale) };
+        let (yes, no) = if arabic { ("نعم", "لا") } else { ("Yes", "No") };
+        Ask { yes: label(yes), no: label(no), arabic, time: 0.0, under: None }
+    }
+
+    /// Size of a button: it pops up a little too big and settles, the second one a moment later.
+    fn pop(&self, yes: bool) -> f32 {
+        let t = ((self.time - if yes { 0.30 } else { 0.40 }) / 0.32).clamp(0.0, 1.0) - 1.0;
+        1.0 + 2.7 * t * t * t + 1.7 * t * t
+    }
+}
+
+/// Middle of a button, measured from the middle of the bar.
+fn ask_x(yes: bool, arabic: bool) -> f32 {
+    let side = (ASK_W + ASK_GAP) / 2.0;
+    if yes == arabic { side } else { -side }
+}
+
+/// The button at a place: `x` from the middle of the bar, `up` from its lower edge.
+fn ask_button(x: f32, up: f32, arabic: bool) -> Option<bool> {
+    let row = (up - ASK_H / 2.0 - 2.0).abs() <= 17.0;
+    [true, false].into_iter().find(|yes| row && (x - ask_x(*yes, arabic)).abs() <= ASK_W / 2.0)
+}
 
 pub fn is_enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
@@ -249,13 +299,17 @@ fn wave(x: f32, phase: f32, layer: f32, height: f32) -> f32 {
 
 /// One frame as premultiplied BGRA. `active` shows the stop square, otherwise a microphone.
 ///
+/// `ask`: the panel is a question with two buttons under it.
 /// `open` goes from 0 (small bar) to 1 (unfolded to show the whole reply). `writing`: the line to write in is open.
-fn render(scale: f32, phase: f32, look: &Look, active: bool, writing: bool, panel: Option<&Panel>, open: f32) -> (i32, i32, Vec<u8>) {
+fn render(scale: f32, phase: f32, look: &Look, active: bool, writing: bool, panel: Option<&Panel>, ask: Option<&Ask>, open: f32) -> (i32, i32, Vec<u8>) {
     let (mut body_w, mut body_h) = (BODY_W, BODY_H);
     if let Some(p) = panel {
         let full_w = (p.w as f32 / scale + 36.0).max(BODY_W + 40.0);
         body_w += (full_w - BODY_W) * open;
         body_h += (p.h as f32 / scale + 14.0) * open;
+        if ask.is_some() {
+            body_h += ASK_H * open;
+        }
     }
     // An even width keeps the bar centred while it grows
     let w = ((body_w + 2.0 * MARGIN) * scale / 2.0).round() as i32 * 2;
@@ -295,6 +349,28 @@ fn render(scale: f32, phase: f32, look: &Look, active: bool, writing: bool, pane
             let down = (from_middle / body_h + 0.5).clamp(0.0, 1.0);
             over([38.0 - 16.0 * down, 56.0 - 22.0 * down, 98.0 - 34.0 * down], cover(d));
             over([110.0, 135.0, 190.0], cover((d + 0.7).abs() - 0.5) * 0.35);
+            if let Some(q) = ask {
+                // An amber edge that breathes: something waits for the user
+                let glow = (0.65 + 0.35 * (q.time * 3.5).sin()) * open;
+                over([255.0, 176.0, 64.0], cover((d + 0.9).abs() - 0.9) * glow);
+                let up = body_h / 2.0 - from_middle;
+                for yes in [true, false] {
+                    let size = q.pop(yes);
+                    if size <= 0.02 || text_alpha <= 0.0 {
+                        continue;
+                    }
+                    let (bx, by) = (x - ask_x(yes, q.arabic), ASK_H / 2.0 + 2.0 - up);
+                    let inside = cover(rounded(bx / size, by / size, ASK_W / 2.0, 17.0, 10.0) * size) * text_alpha;
+                    if inside > 0.0 {
+                        let color = if yes { [46.0, 111.0, 236.0] } else { [58.0, 72.0, 108.0] };
+                        let lit = if q.under == Some(yes) { 28.0 } else { 0.0 };
+                        over(color.map(|c: f32| c + lit), inside);
+                        let label = if yes { &q.yes } else { &q.no };
+                        let at = |v: f32, whole: i32| (v / size * scale + whole as f32 / 2.0 + 0.25).floor() as i32; // never just between two pixels
+                        over([255.0; 3], label.at(at(bx, label.w), at(by, label.h)).0 * inside);
+                    }
+                }
+            }
 
             let (px_x, px_y) = (x - icon_x, y);
             let shade = (px_y / 28.0 + 0.5).clamp(0.0, 1.0);
@@ -502,6 +578,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let _ = GetWindowRect(hwnd, &mut r);
                 let scale = GetDpiForSystem() as f32 / 96.0;
                 let from_right = (r.right - r.left - grab) as f32 / scale - MARGIN;
+                if ASKING.load(Ordering::Relaxed) {
+                    let up = (r.bottom - r.top - GRAB_Y.load(Ordering::Relaxed)) as f32 / scale - MARGIN;
+                    let x = (grab as f32 - (r.right - r.left) as f32 / 2.0) / scale;
+                    if let Some(yes) = ask_button(x, up, !crate::say::english()) {
+                        ANSWER.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
+                    }
+                    // Just beside a button: nothing, and above all not the window of the app
+                    if GRAB_Y.load(Ordering::Relaxed) as f32 / scale > MARGIN + BODY_H {
+                        return LRESULT(0);
+                    }
+                }
                 let dy = GRAB_Y.load(Ordering::Relaxed) as f32 / scale - MARGIN - BODY_H / 2.0;
                 if (from_right - BUTTON_IN).hypot(dy) <= 15.5 {
                     BUTTON_PRESSED.store(true, Ordering::Relaxed);
@@ -555,7 +642,7 @@ unsafe fn run(state: Arc<AppState>, rt: tokio::runtime::Handle) {
     };
     RegisterClassW(&class);
     let scale = GetDpiForSystem() as f32 / 96.0;
-    let (w, h, _) = render(scale, 0.0, &Mood::Idle.look(), false, false, None, 0.0);
+    let (w, h, _) = render(scale, 0.0, &Mood::Idle.look(), false, false, None, None, 0.0);
     let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
     let hwnd = match CreateWindowExW(
         style,
@@ -605,6 +692,9 @@ unsafe fn run(state: Arc<AppState>, rt: tokio::runtime::Handle) {
     let mut keep_until = Instant::now();
     let mut raised = Instant::now();
     let mut warned = 0isize;
+    let mut ask: Option<Ask> = None;
+    // The question on show, and whether it was answered here already
+    let (mut asked, mut answered) = (String::new(), false);
     loop {
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -627,7 +717,13 @@ unsafe fn run(state: Arc<AppState>, rt: tokio::runtime::Handle) {
             let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, area.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         }
         // The line to write in takes the front from a full-screen game, and the bar was gone with it
-        let want = is_enabled() && (appwin::bar_wanted() || crate::ask_bar::is_open());
+        // Before paying, deleting or sending it comes out by itself, also beside the open window of the app
+        let question = crate::agent::danger_question().filter(|_| is_enabled()).map(|(ar, en)| crate::say::t(&ar, &en).to_string());
+        if question.is_none() {
+            (asked, answered) = (String::new(), false);
+        }
+        let asks = question.is_some() && !answered;
+        let want = is_enabled() && (asks || appwin::bar_wanted() || crate::ask_bar::is_open());
         crate::ask_bar::follow(hwnd, want);
         if let Some(text) = crate::ask_bar::take_sent() {
             // The program from before gets the keyboard back first: the command is about that one
@@ -688,7 +784,30 @@ unsafe fn run(state: Arc<AppState>, rt: tokio::runtime::Handle) {
             press_button(&rt, state.config.web_port, busy, listening);
         }
         set_click_through(hwnd, AGENT_INPUTS.load(Ordering::SeqCst) > 0);
-        let reply = REPLY.lock().unwrap().take();
+        if let Some(text) = question.as_ref().filter(|q| **q != asked) {
+            (asked, answered) = (text.clone(), false);
+            ANSWER.store(0, Ordering::Relaxed);
+            panel = Some(Panel::new(&crate::gui::clean(text), scale));
+            ask = Some(Ask::new(!crate::say::english(), scale));
+            shown_text = String::new();
+            open = 0.0;
+        }
+        let pressed = ANSWER.swap(0, Ordering::Relaxed);
+        if pressed != 0 && asks {
+            answered = true;
+            let text = if pressed == 1 { "yes" } else { "no" };
+            tell(&rt, state.config.web_port, "command", serde_json::json!({ "text": text }), 0);
+        }
+        let asks = question.is_some() && !answered;
+        if ask.is_some() {
+            keep_until = Instant::now() + if asks { Duration::from_secs(1) } else { Duration::ZERO };
+        }
+        let mut reply = REPLY.lock().unwrap().take();
+        if asks {
+            reply = None;
+        } else if reply.is_some() {
+            ask = None;
+        }
         if let Some((text, ms)) = reply {
             let mut new = Panel::new(&text, scale);
             // The same reply, a little longer: what is visible stays visible
@@ -711,6 +830,15 @@ unsafe fn run(state: Arc<AppState>, rt: tokio::runtime::Handle) {
         }
         if open == 0.0 && goal == 0.0 {
             panel = None;
+            ask = None;
+        }
+        ASKING.store(asks && open > 0.9, Ordering::Relaxed);
+        if let Some(q) = ask.as_mut() {
+            q.time += dt;
+            let (mut at, mut r) = (POINT::default(), RECT::default());
+            let there = GetCursorPos(&mut at).is_ok() && GetWindowRect(hwnd, &mut r).is_ok();
+            let x = (at.x as f32 - (r.left + r.right) as f32 / 2.0) / scale;
+            q.under = if there { ask_button(x, (r.bottom - at.y) as f32 / scale - MARGIN, q.arabic) } else { None };
         }
         if let Some(p) = panel.as_mut().filter(|_| open > 0.6) {
             p.shown += dt * p.lines_per_sec;
@@ -719,7 +847,7 @@ unsafe fn run(state: Arc<AppState>, rt: tokio::runtime::Handle) {
         look = look.toward(mood.look(), (dt * 7.0).min(1.0));
         phase += dt * look.speed;
         let writing = crate::ask_bar::is_open();
-        let (w, h, px) = render(scale, phase, &look, busy || listening, writing, panel.as_ref(), open);
+        let (w, h, px) = render(scale, phase, &look, busy || listening, writing, panel.as_ref(), ask.as_ref(), open);
         paint(hwnd, w, h, &px, opacity);
         if !VISIBLE.swap(true, Ordering::Relaxed) {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -754,10 +882,30 @@ mod tests {
             assert!(if p.rtl { right > left } else { left > right }, "{text}");
             for (n, shown) in [0.6, 1.4, 9.0].into_iter().enumerate() {
                 p.shown = shown;
-                let (w, h, px) = render(1.0, 1.7, &Mood::Speaking.look(), true, false, Some(&p), 1.0);
+                let (w, h, px) = render(1.0, 1.7, &Mood::Speaking.look(), true, false, Some(&p), None, 1.0);
                 assert!(h > p.h + BODY_H as i32 && w % 2 == 0);
                 dump(&format!("reply{i}{n}"), w, h, &px);
             }
+        }
+    }
+
+    #[test]
+    fn a_question_has_two_buttons() {
+        for arabic in [true, false] {
+            // Yes where reading begins, and nothing between them or above
+            assert_eq!(ask_button(ask_x(true, arabic), 26.0, arabic), Some(true));
+            assert_eq!(ask_button(ask_x(false, arabic), 26.0, arabic), Some(false));
+            assert_eq!(ask_x(true, arabic) > 0.0, arabic);
+            assert!(ask_button(0.0, 26.0, arabic).is_none() && ask_button(ask_x(true, arabic), 60.0, arabic).is_none());
+            let text = if arabic { "هذا حذف: «Delete picture» في «Paint shop». تبيني أكمل؟" } else { "This deletes: \"Delete picture\" in \"Paint shop\". Shall I do it?" };
+            let (mut p, mut q) = unsafe { (Panel::new(text, 2.0), Ask::new(arabic, 2.0)) };
+            for (n, (time, open)) in [(0.1, 0.3), (0.42, 0.9), (0.55, 0.98), (1.6, 1.0)].into_iter().enumerate() {
+                (p.shown, q.time, q.under) = (time * 3.0, time, (n == 3).then_some(true));
+                let (w, h, px) = render(2.0, 1.7, &Mood::Working.look(), true, false, Some(&p), Some(&q), open);
+                assert!(px.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+                dump(&format!("ask{}{n}", if arabic { "ar" } else { "en" }), w, h, &px);
+            }
+            assert!(q.pop(true) > 0.99 && Ask { time: 0.0, ..q }.pop(true).abs() < 0.01);
         }
     }
 
@@ -793,7 +941,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let (w, h, px) = render(2.0, 3.7, &mood.look(), mood != Mood::Idle, mood == Mood::Listening, None, 0.0);
+            let (w, h, px) = render(2.0, 3.7, &mood.look(), mood != Mood::Idle, mood == Mood::Listening, None, None, 0.0);
             assert_eq!(px.len(), (w * h * 4) as usize);
             assert!(px[3] < 6, "corner must be transparent");
             let mid = ((h / 2 * w + w / 2 + 8) * 4) as usize;

@@ -54,20 +54,9 @@ pub struct MemoryStore {
 impl MemoryStore {
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        if Path::new(&path).exists() {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(file) = serde_json::from_str::<MemoryFile>(&raw) {
-                    let next = file
-                        .next_id
-                        .max(file.items.iter().map(|i| i.id).max().unwrap_or(0) + 1)
-                        .max(1);
-                    return Self {
-                        path,
-                        next_id: next,
-                        items: file.items,
-                    };
-                }
-            }
+        if let Some(file) = crate::keep::load::<MemoryFile>(&path) {
+            let next = file.next_id.max(file.items.iter().map(|i| i.id).max().unwrap_or(0) + 1).max(1);
+            return Self { path, next_id: next, items: file.items };
         }
         Self {
             path,
@@ -82,7 +71,7 @@ impl MemoryStore {
             items: self.items.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&file) {
-            let _ = std::fs::write(&self.path, json);
+            crate::keep::save_or_say(&self.path, &json);
         }
     }
 

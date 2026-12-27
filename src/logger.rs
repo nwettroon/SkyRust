@@ -107,7 +107,7 @@ pub fn now_hms() -> String {
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
 }
 
-fn stamp() -> String {
+pub fn stamp() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }

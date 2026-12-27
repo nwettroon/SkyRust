@@ -108,7 +108,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_F10, VK_F8, VK_F9,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(PartialEq, Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
     Click {
@@ -669,6 +669,10 @@ impl InputController {
                     crate::only::come_forward();
                 }
             }
+        }
+        // Paying, deleting and sending wait for the user's yes, every time
+        if !profile.is_game && !crate::danger::may(action, stop_flag) {
+            return None;
         }
         // Debug builds can be tried out without touching the real mouse and keyboard
         if let Some(done) = DONE.lock().unwrap().as_mut().filter(|_| !matches!(action, Action::Wait { .. })) {

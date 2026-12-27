@@ -12,7 +12,7 @@ static SORTED: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 
 fn with<T>(f: impl FnOnce(&mut BTreeSet<String>) -> T) -> T {
     let mut all = SORTED.lock().unwrap_or_else(|e| e.into_inner());
-    f(all.get_or_insert_with(|| std::fs::read_to_string(FILE).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()))
+    f(all.get_or_insert_with(|| crate::keep::load(FILE).unwrap_or_default()))
 }
 
 /// Whether the fields come sorted for this model.
@@ -24,9 +24,7 @@ pub fn note_sorted(model: &str) {
     with(|all| {
         if all.insert(model.to_lowercase()) {
             if let Ok(s) = serde_json::to_string_pretty(all) {
-                if let Err(e) = std::fs::write(FILE, s) {
-                    tracing::warn!("could not save {FILE}: {e}");
-                }
+                crate::keep::save_or_say(FILE, &s);
             }
         }
     });

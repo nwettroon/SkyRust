@@ -36,6 +36,7 @@ pub(super) async fn message_asked(state: &Arc<AppState>, my_gen: u64, goal: &str
                 answer(state, lang, "نافذة المحادثة راحت، وما أرسلت شي.".into(), "The chat window is gone, nothing was sent.".into()).await;
                 return Some(false);
             }
+            crate::danger::agreed_to(crate::danger::Kind::Send);
             return Some(send_now(state, my_gen, lang, &u.message).await);
         }
     }
@@ -166,6 +167,9 @@ pub(super) async fn deliver(state: &Arc<AppState>, my_gen: u64, m: crate::messag
 
 pub(super) async fn send_now(state: &Arc<AppState>, my_gen: u64, lang: Language, m: &crate::message::Message) -> bool {
     pause(state, my_gen, Duration::from_millis(200)).await;
+    if !m.person.is_empty() {
+        crate::danger::next_sends(&format!("{}: {}", m.person, m.words));
+    }
     if is_cancelled(state, my_gen) || !run_act_boxed(state, my_gen, crate::brain::Run::Do(vec![Action::KeyPress { key: "enter".into() }])).await {
         return false;
     }

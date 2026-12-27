@@ -66,6 +66,12 @@ pub(super) async fn thing_among(state: &Arc<AppState>, my_gen: u64, goal: &str, 
     let (items, list) = names_list(windows.first()?, sliders);
     // Too few names: the program tells Windows nothing about itself, so the picture has to do
     if items.is_empty() || (eyes == EYES_AUTO && items.len() < 5 && !sliders) {
+        // Unless the very words that were said stand there once
+        if let Some(crate::target::Target::Named { name, file: false }) = parse_target(goal).filter(|_| crate::reader::wanted(all)) {
+            let (jpeg, monitor) = (frame.jpeg_bytes.clone(), frame.monitor);
+            let read = tokio::task::spawn_blocking(move || crate::reader::things(&jpeg, monitor)).await.unwrap_or_default();
+            return crate::reader::exactly(&name.join(" "), &read).cloned();
+        }
         return None;
     }
     let ask = format!(
@@ -268,7 +274,9 @@ pub(super) async fn run_act(state: &Arc<AppState>, my_gen: u64, goal: &str, run:
     let speed = state.inner.read().await.cursor_speed;
     let label: Vec<String> = actions.iter().map(|a| a.summary()).collect();
     let st = state.clone();
+    let wheel = only_scrolls(&actions);
     let done = tokio::task::spawn_blocking(move || {
+        let page = wheel.and_then(|_| page_now(LOOK));
         let profile = MotionProfile { is_game: false, urgency: Urgency::Normal, speed, is_precision: false };
         let mut hand = st.hand();
         for a in &actions {
@@ -277,10 +285,22 @@ pub(super) async fn run_act(state: &Arc<AppState>, my_gen: u64, goal: &str, run:
             }
             hand.execute(a, profile, &st.stop_flag);
         }
+        page
     })
     .await;
+    // The user said no, or is asked later: nothing was pressed
+    if is_cancelled(state, my_gen) || crate::danger::is_held() {
+        return false;
+    }
     state.push_log("step", format!("⚡ تنفيذ مباشر: [{}]", label.join(", "))).await;
-    done.is_ok() && !is_cancelled(state, my_gen)
+    let ok = done.is_ok();
+    if let (Some(up), Ok(Some(page))) = (wheel, done) {
+        if page_moved(state, my_gen, page, LOOK, up).await == Some(false) {
+            let (ar, en) = did_not_move(up);
+            answer(state, lang, ar, en).await;
+        }
+    }
+    ok && !crate::danger::is_held() && !is_cancelled(state, my_gen)
 }
 
 /// A game that holds the pointer. YouTube hides it too while a video plays, and that is no game.
@@ -522,7 +542,7 @@ pub(super) async fn shows(state: &Arc<AppState>, rects: &[[i32; 4]], names: &[St
     let mut out = Vec::new();
     for (p, name) in parts.iter().zip(names) {
         let check = format!("Does this picture show: {name}? Answer with one word, yes or no.");
-        out.push(if live { state.llama_omni.yes_chance(&check, p).await } else { state.ollama.yes_chance(&model, &check, p, kv.clamp(2048, 16384)).await }.unwrap_or(0.0));
+        out.push(if live { state.llama_omni.yes_chance(&check, p).await } else { state.ollama.yes_chance(&model, &check, p, crate::llama_rt::size(kv)).await }.unwrap_or(0.0));
     }
     out
 }

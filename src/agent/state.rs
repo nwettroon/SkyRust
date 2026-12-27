@@ -41,6 +41,7 @@ impl AppState {
                 target_fps,
                 frames_per_step,
                 kv_cache_tokens,
+                model_limit: Default::default(),
                 desktop_res,
                 game_res,
                 desktop_model,
@@ -114,7 +115,13 @@ impl AppState {
             }),
             direct_voice: AtomicBool::new(crate::prefs::Prefs::load().direct_voice.unwrap_or(false)),
             translate: AtomicBool::new(crate::prefs::Prefs::load().translate.unwrap_or(true)),
-            rest_look: AtomicBool::new(crate::prefs::Prefs::load().rest_look.unwrap_or(true)),
+            rest_look: {
+                let p = crate::prefs::Prefs::load();
+                for (kind, on) in crate::danger::Kind::ALL.into_iter().zip([p.ask_pay, p.ask_delete, p.ask_send]) {
+                    kind.set_asks(on.unwrap_or(true));
+                }
+                AtomicBool::new(crate::prefs::Prefs::load().rest_look.unwrap_or(true))
+            },
             eyes: std::sync::atomic::AtomicU8::new(crate::prefs::Prefs::load().eyes.unwrap_or(EYES_AUTO)),
             nemotron: AtomicBool::new(crate::prefs::Prefs::load().nemotron.unwrap_or(false)),
             cohere: AtomicBool::new(crate::prefs::Prefs::load().cohere.unwrap_or(false)),
@@ -413,6 +420,7 @@ impl AppState {
         self.pending_pick.lock().unwrap().take();
         self.pending_uninstall.lock().unwrap().take();
         MEANT.lock().unwrap().take();
+        crate::danger::forget();
         LATER.lock().unwrap().clear();
         CURRENT.lock().unwrap().take();
         self.inner.write().await.task_queue.clear();
@@ -430,6 +438,12 @@ impl AppState {
             || self.pending_uninstall.lock().unwrap().as_ref().is_some_and(|p| p.0.elapsed() < PICK_WAIT)
             || MEANT.lock().unwrap().as_ref().is_some_and(|p| p.0.elapsed() < PICK_WAIT)
             || self.asks_how()
+            || self.asks_danger()
+    }
+
+    /// Whether to pay, delete or send is asked right now.
+    pub fn asks_danger(&self) -> bool {
+        crate::danger::is_open() || CURRENT.lock().unwrap().as_ref().is_some_and(|c| matches!(c.trouble, Trouble::Danger(_)) && c.asked.elapsed() < PICK_WAIT)
     }
 
     /// A job of a long command did not work and the user was just asked what to do about it.
@@ -440,6 +454,9 @@ impl AppState {
     /// Whether this text answers the question that is open right now.
     pub fn is_answer(&self, text: &str) -> bool {
         let picks = self.pending_pick.lock().unwrap().as_ref().is_some_and(|p| p.asked.elapsed() < PICK_WAIT && p.reply(text).is_some());
+        if self.asks_danger() {
+            return crate::danger::yes_or_no(text).is_some() && !crate::voice::is_echo(text);
+        }
         picks || (self.is_asking() && crate::intent::yes_or_no(text).is_some()) || (self.asks_how() && again_or_leave(text).is_some())
     }
 
@@ -506,6 +523,25 @@ impl AppState {
         crate::ollama::FREE.store(on, Ordering::Relaxed);
         crate::prefs::update(|p| p.free_model = Some(on));
         let msg = if on { "🧪 قائمة الأوامر مطفية: الموديل يفكر ويتحكم لحاله." } else { "📋 قائمة الأوامر شغالة." };
+        self.push_log("info", msg).await;
+    }
+
+    pub async fn set_ask_danger(&self, kind: crate::danger::Kind, on: bool) {
+        use crate::danger::Kind;
+        kind.set_asks(on);
+        crate::prefs::update(|p| {
+            *match kind {
+                Kind::Pay => &mut p.ask_pay,
+                Kind::Delete => &mut p.ask_delete,
+                Kind::Send => &mut p.ask_send,
+            } = Some(on)
+        });
+        let what = match kind {
+            Kind::Pay => "الدفع",
+            Kind::Delete => "الحذف",
+            Kind::Send => "الإرسال",
+        };
+        let msg = if on { format!("✋ أسألك قبل {what}.") } else { format!("⚠️ ما عاد أسألك قبل {what}.") };
         self.push_log("info", msg).await;
     }
 
@@ -821,7 +857,8 @@ impl AppState {
         if clean.is_empty() {
             return;
         }
-        if !self.running_flag.load(Ordering::Relaxed) {
+        let answers = crate::danger::is_open() && crate::danger::yes_or_no(&clean).is_some();
+        if answers || !self.running_flag.load(Ordering::Relaxed) {
             self.start_task(clean, mode_override).await;
             return;
         }
@@ -978,10 +1015,7 @@ impl AppState {
 
     pub async fn set_kv_cache(self: &Arc<Self>, tokens: u32) -> anyhow::Result<u32> {
         let norm = normalize_kv_cache_tokens(tokens);
-        {
-            let mut guard = self.inner.write().await;
-            guard.kv_cache_tokens = norm;
-        }
+        let before = std::mem::replace(&mut self.inner.write().await.kv_cache_tokens, norm);
         if norm == 0 {
             self.push_log("info", "🧠 تم تعطيل KV-Cache (سيتم إعادة حساب كل خطوة).")
                 .await;
@@ -1011,6 +1045,10 @@ impl AppState {
                 *mgr = Some(LlamaServerManager::start(llama_port(), &llama_model, live_ctx)?);
             }
             let ready = self.llama_omni.wait_ready(Duration::from_secs(45)).await;
+            if !ready && before < norm {
+                self.push_log("warn", format!("⚠️ حجم {}K ما كفى الكرت، أرجع لـ{}K.", norm / 1024, before / 1024)).await;
+                return Box::pin(self.set_kv_cache(before)).await;
+            }
             if !ready {
                 *self.llama_mgr.lock().unwrap() = None;
                 self.llama_mode_flag.store(false, Ordering::Relaxed);
@@ -1022,9 +1060,33 @@ impl AppState {
             self.refresh_health().await;
             self.push_log("info", "✅ تم تطبيق حجم KV-Cache الجديد على llama-server بنجاح.")
                 .await;
+        } else if norm > 8192 {
+            // Whether it fits is only known once the model is there with it
+            let st = self.clone();
+            tokio::spawn(async move { st.try_size(norm).await });
         }
 
         Ok(norm)
+    }
+
+    /// Loads the model with the size just chosen and says when the card is too small for it.
+    async fn try_size(self: &Arc<Self>, size: u32) {
+        let model = self.inner.read().await.model.clone();
+        if self.ollama.load(&model, size).await.is_err() {
+            return;
+        }
+        self.refresh_health().await;
+        let g = self.inner.read().await;
+        if g.kv_cache_tokens != size {
+            return; // another one was chosen in the meantime
+        }
+        let loaded = g.loaded_models.iter().find(|m| m.name == model).cloned();
+        drop(g);
+        if let Some(m) = loaded.filter(|m| !m.fits()) {
+            let gb = |mb: u64| mb as f32 / 1024.0;
+            let text = format!("⚠️ حجم {}K أكبر من الكرت: {:.1} من {:.1} جيجا بس صارت عليه، وبيصير الرد أبطأ. اختر حجم أصغر.", size / 1024, gb(m.size_vram_mb), gb(m.size_mb));
+            self.push_log("warn", text).await;
+        }
     }
 
     pub async fn set_llama_model(self: &Arc<Self>, model_id: String) -> anyhow::Result<String> {
@@ -1235,10 +1297,15 @@ impl AppState {
         }
         let aside = crate::card::saw(&running_res);
         guard.loaded_models = running_res;
+        let new = Some(guard.model.clone()).filter(|m| guard.ollama_ok && *m != guard.model_limit.0);
         guard.whisper_ok = whisper_ok;
         guard.piper_ok = piper_ok;
         guard.llama_ok = llama_ok;
         drop(guard);
+        if let Some(model) = new {
+            let most = self.ollama.context_limit(&model).await.unwrap_or(0);
+            self.inner.write().await.model_limit = (model, most);
+        }
         self.invalidate_status_cache();
         if aside {
             let text = format!("⚠️ الموديل على المعالج مو على {}، عشان كذا بطيء. اضغط «شغّله على الكرت» في صفحة الأوامر.", crate::card::unused());
@@ -1347,6 +1414,8 @@ impl AppState {
             target_fps: guard.target_fps,
             frames_per_step: guard.frames_per_step,
             kv_cache_tokens: guard.kv_cache_tokens,
+            kv_limit: if guard.model_limit.0 == guard.model { guard.model_limit.1 } else { 0 },
+            kv_shared: self.ctx_beside_live(guard.kv_cache_tokens) < guard.kv_cache_tokens,
             model: guard.model.clone(),
             desktop_model: guard.desktop_model.clone(),            game_model: guard.game_model.clone(),            available_models: guard.available_models.clone(),            model_sizes: guard.model_sizes.clone(),
             loaded_models: guard.loaded_models.clone(),
@@ -1354,6 +1423,12 @@ impl AppState {
             task_queue: guard.task_queue.iter().cloned().collect(),
             memories,
             use_memory: self.use_memory.load(Ordering::Relaxed),
+            ways: crate::ways::count(),
+            asks: crate::danger::Kind::ALL.map(|k| k.asks()),
+            question: danger_question(),
+            newer: crate::update::newer(),
+            ready: crate::update::ready(),
+            news: crate::update::news(),
             live_alone: self.live_alone.load(Ordering::Relaxed),
             free_model: crate::ollama::is_free(),
             translate: self.translate.load(Ordering::Relaxed),
@@ -1401,6 +1476,24 @@ impl AppState {
 
     pub async fn start_task(self: &Arc<Self>, goal: String, mode_override: Option<AgentMode>) {
         let mut clean_goal = goal.trim().to_string();
+        // The task is still there and waits for this one word
+        if crate::danger::is_open() {
+            if let Some(yes) = crate::danger::yes_or_no(&clean_goal) {
+                self.push_log("user", format!("🗣️ {clean_goal}")).await;
+                self.tts.interrupt();
+                crate::danger::reply(yes);
+                return;
+            }
+        }
+        crate::danger::forget();
+        let unhappy = crate::intent::wrong_click(&clean_goal) || crate::mend::tries_again(&clean_goal) || crate::mend::complains(&clean_goal);
+        if crate::ways::doubt(&clean_goal, unhappy) {
+            self.push_log("info", "🧠 نسيت الطريقة اللي حفظتها للأمر اللي قبل.").await;
+        }
+        let unhappy = crate::intent::wrong_click(&clean_goal) || crate::mend::tries_again(&clean_goal) || crate::mend::complains(&clean_goal);
+        if crate::ways::doubt(&clean_goal, unhappy) {
+            self.push_log("info", "🧠 نسيت الطريقة اللي حفظتها للأمر اللي قبل.").await;
+        }
         // "اسمه LegacyLauncher": an answer does not change the language of the questions
         let answers = CURRENT.lock().unwrap().is_some();
         if !answers {
@@ -1598,6 +1691,7 @@ impl AppState {
             // A whole new command is no answer
             Some((Trouble::Wrong(_), true)) => clean_goal.split_whitespace().count() <= 14 && crate::plan::jobs(&clean_goal).is_empty(),
             Some((Trouble::Page, _)) => says_go_on(&clean_goal),
+            Some((Trouble::Danger(_), true)) => crate::danger::yes_or_no(&clean_goal).is_some(),
             _ => answered,
         };
         if let Some(c) = current.take_if(|_| told) {
@@ -1630,6 +1724,7 @@ impl AppState {
                 }
                 let (retry, leave) = match &c.trouble {
                     _ if answered => (Some(clean_goal), false),
+                    Trouble::Danger(_) => (None, crate::danger::yes_or_no(&clean_goal) != Some(true)),
                     Trouble::Wrong(why) => match again_or_leave(&clean_goal) {
                         Some(true) => (Some(c.job.1.clone()), false),
                         // Without that step, but the ones after it are still wanted

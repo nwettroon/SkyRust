@@ -454,7 +454,9 @@ pub(super) async fn run_fast_plan(
     let st = state.clone();
     let actions = std::mem::take(&mut plan.actions);
     let opens_app = actions.iter().any(|a| matches!(a, Action::OpenApp { .. })).then(crate::uia::window_ids);
-    let (returned, report) = tokio::task::spawn_blocking(move || {
+    let wheel = only_scrolls(&actions);
+    let (returned, report, page) = tokio::task::spawn_blocking(move || {
+        let page = wheel.and_then(|_| page_now(LOOK));
         for act in &actions {
             if is_cancelled(&st, my_gen) {
                 break;
@@ -462,7 +464,7 @@ pub(super) async fn run_fast_plan(
             exec.feed(act, profile, &st.stop_flag);
         }
         let report = exec.finish_step();
-        (exec, report)
+        (exec, report, page)
     })
     .await
     .unwrap();
@@ -471,12 +473,17 @@ pub(super) async fn run_fast_plan(
         plan.reply_ar.push_str(" (ما ظهرت نافذة للحين)");
         plan.reply_en.push_str(" (no window has appeared yet)");
     }
+    if let (Some(up), Some(page)) = (wheel, page) {
+        if page_moved(state, my_gen, page, LOOK, up).await == Some(false) {
+            (plan.reply_ar, plan.reply_en) = did_not_move(up);
+        }
+    }
     let ok = match &plan.verify_title {
         Some(q) => wait_for_title(state, my_gen, q, Duration::from_secs(5)).await,
         None => true,
     };
-    if is_cancelled(state, my_gen) {
-        return (returned, false);
+    if is_cancelled(state, my_gen) || crate::danger::is_held() {
+        return (returned, !is_cancelled(state, my_gen));
     }
     if let Some(ids) = opens_app {
         let said = state.last_said.lock().unwrap().as_ref().map_or(String::new(), |l| l.1.clone());

@@ -281,7 +281,7 @@ pub(super) async fn find_described_video(
     let live = state.live_acts();
     let (model, ctx) = {
         let g = state.inner.read().await;
-        (g.model.clone(), state.ctx_beside_live(g.kv_cache_tokens).clamp(2048, 16384))
+        (g.model.clone(), crate::llama_rt::size(state.ctx_beside_live(g.kv_cache_tokens)))
     };
     let (mut page, mut waited) = (0, 0);
     while page < 3 {

@@ -23,12 +23,12 @@ static CHOICES: Mutex<Option<Vec<Choice>>> = Mutex::new(None);
 fn with<T>(f: impl FnOnce(&mut Vec<Choice>) -> (T, bool)) -> T {
     let mut guard = CHOICES.lock().unwrap();
     let list = guard.get_or_insert_with(|| {
-        std::fs::read_to_string(FILE).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        crate::keep::load(FILE).unwrap_or_default()
     });
     let (out, changed) = f(list);
     if changed && !cfg!(test) {
         if let Ok(json) = serde_json::to_string_pretty(list) {
-            let _ = std::fs::write(FILE, json);
+            crate::keep::save_or_say(FILE, &json);
         }
     }
     out

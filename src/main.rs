@@ -13,10 +13,13 @@ mod meter;
 mod supertonic;
 mod scroll;
 mod sense;
+mod shift;
 mod silero;
 mod sound;
 mod choices;
 mod context;
+mod crash;
+mod danger;
 mod page;
 mod paint;
 mod tabs;
@@ -28,6 +31,7 @@ mod guard;
 mod gui;
 mod intro;
 mod input;
+mod keep;
 mod intent;
 mod learn;
 mod llama_rt;
@@ -47,6 +51,7 @@ mod orb;
 mod ask_bar;
 mod overlay;
 mod plan;
+mod reader;
 mod prefs;
 mod px;
 mod screen;
@@ -57,8 +62,10 @@ mod tile;
 mod trusted;
 mod system;
 mod target;
+mod ways;
 mod world;
 mod uia;
+mod update;
 mod voice;
 mod web;
 
@@ -213,6 +220,10 @@ fn attach_terminal() {
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("SkyRust {}", update::VERSION);
+        return Ok(());
+    }
     if std::env::args().any(|a| a == cohere::FLAG) {
         cohere::serve();
         return Ok(());
@@ -232,6 +243,11 @@ fn main() -> Result<()> {
     screen::init_dpi_awareness();
     attach_terminal();
     resolve_project_root();
+    crash::watch();
+    let mut words = std::env::args().skip_while(|a| a != "--after").skip(1);
+    if let Some(pid) = words.next().and_then(|p| p.parse().ok()) {
+        update::wait_for(pid);
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -404,6 +420,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if update::at_start() {
+        return Ok(());
+    }
     let port = cfg.web_port;
     if has("--no-browser") || has("--web") {
         if has("--web") {
@@ -425,7 +444,7 @@ async fn serve(cfg: Config) -> Result<()> {
     let url = format!("http://127.0.0.1:{}", cfg.web_port);
 
     println!("=====================================================");
-    println!("  SkyRust v0.2 — وكيل التحكم الذكي المحلي (Rust)");
+    println!("  SkyRust {} — وكيل التحكم الذكي المحلي (Rust)", update::VERSION);
     println!("  سطح المكتب: {} | الألعاب: {}", cfg.model, cfg.game_model);
     println!("  الرابط: {url}");
     println!("  الاختصارات: F8 (تكلم) | F9 (إيقاف فوري) | F10 (تبديل الوضع)");
@@ -530,6 +549,7 @@ async fn serve(cfg: Config) -> Result<()> {
             }
         });
     }
+    tokio::spawn(update::watch(state.clone()));
     tokio::spawn(agent::watch_screen(state.clone()));
     tokio::spawn(agent::look_at_rest(state.clone()));
 

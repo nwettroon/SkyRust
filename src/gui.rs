@@ -202,7 +202,16 @@ fn is_installed(s: &Status, id: &str) -> bool {
 const PERCENTS: [u8; 10] = [20, 30, 40, 50, 60, 70, 75, 80, 90, 100];
 const FPS: [u32; 7] = [1, 2, 5, 10, 15, 30, 60];
 const FRAMES: [u32; 5] = [1, 2, 3, 4, 6];
-const KV_CACHE: [(u32, Both); 5] = [(0, ("بدون", "Off")), (2048, ("2K", "2K")), (4096, ("4K", "4K")), (8192, ("8K", "8K")), (16384, ("16K", "16K"))];
+const KV_CACHE: [(u32, Both); 8] = [
+    (0, ("بدون", "Off")),
+    (2048, ("2K", "2K")),
+    (4096, ("4K", "4K")),
+    (8192, ("8K", "8K")),
+    (16384, ("16K", "16K")),
+    (32768, ("32K", "32K")),
+    (65536, ("64K", "64K")),
+    (131_072, ("128K", "128K")),
+];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -222,6 +231,10 @@ pub(crate) struct Status {
     target_fps: f32,
     frames_per_step: u32,
     kv_cache_tokens: u32,
+    kv_limit: u32,
+    kv_shared: bool,
+    /// Megabytes of the loaded model on the card and in all, when it does not fit there.
+    kv_over: Option<(u64, u64)>,
     desktop_model: String,
     game_model: String,
     model: String,
@@ -245,6 +258,12 @@ pub(crate) struct Status {
     logs: Vec<LogLine>,
     memories: Vec<Memory>,
     use_memory: bool,
+    ways: usize,
+    asks: [bool; 3],
+    question: Option<(String, String)>,
+    newer: Option<String>,
+    ready: Option<String>,
+    news: Option<crate::update::News>,
     live_alone: bool,
     free_model: bool,
     translate: bool,
@@ -288,6 +307,9 @@ impl From<crate::agent::StatusSnapshot> for Status {
             target_fps: s.target_fps,
             frames_per_step: s.frames_per_step as u32,
             kv_cache_tokens: s.kv_cache_tokens,
+            kv_limit: s.kv_limit,
+            kv_shared: s.kv_shared,
+            kv_over: s.loaded_models.iter().find(|m| m.name == s.model && !m.fits()).map(|m| (m.size_vram_mb, m.size_mb)),
             desktop_model: s.desktop_model,
             game_model: s.game_model,
             model: s.model,
@@ -332,6 +354,12 @@ impl From<crate::agent::StatusSnapshot> for Status {
                 .map(|m| Memory { id: m.id, text: m.text })
                 .collect(),
             use_memory: s.use_memory,
+            ways: s.ways,
+            asks: s.asks,
+            question: s.question,
+            newer: s.newer,
+            ready: s.ready,
+            news: s.news,
             live_alone: s.live_alone,
             free_model: s.free_model,
             translate: s.translate,
@@ -783,7 +811,7 @@ impl App {
                 // Normally the engine ends the process itself after freeing the models
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_secs(6));
-                    std::process::exit(0);
+                    crate::update::leave();
                 });
                 return Task::batch([
                     window::set_mode(id, window::Mode::Hidden),
@@ -822,6 +850,29 @@ impl App {
         let mut body = Column::new().spacing(16).max_width(900);
         if !self.notice.is_empty() {
             body = body.push(banner(&shown(&clean(&self.notice)), WARN, None));
+        }
+        if let Some((ar, en)) = &self.status.question {
+            let say = |text: &str| Msg::Post("/api/command", json!({ "text": text }));
+            body = body.push(
+                container(across(vec![
+                    line(&shown(&clean(t(ar, en))), 15.0, WARN).into(),
+                    solid(t("نعم", "Yes"), ACCENT, Some(say(t("نعم", "yes")))),
+                    solid(t("لا", "No"), LINE, Some(say(t("لا", "no")))),
+                ]))
+                .padding([13, 18])
+                .style(|_| filled(CARD, 12.0, true)),
+            );
+        }
+        if let Some(n) = &self.status.news {
+            body = body.push(news(n));
+        }
+        if let Some(v) = &self.status.ready {
+            let text = format!("{} {v} {}", t("الإصدار", "Version"), t("جاهز، ويتركب لحاله إذا قفلت التطبيق.", "is ready and installs itself when you close SkyRust."));
+            body = body.push(banner(&text, GOOD, Some((t("أعد التشغيل الآن", "Restart now"), Msg::Post("/api/update/restart", json!({}))))));
+        }
+        if let Some(v) = &self.status.newer {
+            let text = format!("{} {v}", t("نزل إصدار جديد من SkyRust:", "A new version of SkyRust is out:"));
+            body = body.push(banner(&text, GOOD, Some((t("افتح صفحة التحميل", "Open the download page"), Msg::Post("/api/update/open", json!({}))))));
         }
         let body = container(body.push(page)).padding([26, 30]).center_x(Length::Fill);
         let body = scrollable(body).height(Length::Fill).width(Length::Fill).style(bars);
@@ -1299,7 +1350,8 @@ impl App {
     fn general(&self) -> Element<'_, Msg> {
         let s = &self.status;
         let switch = |on, path: &'static str| toggle(on, Msg::Post(path, json!({})));
-        group(None, vec![
+        let asks = |i: usize, what: &'static str| toggle(s.asks[i], Msg::Post("/api/ask-danger", json!({ "what": what })));
+        let first = group(None, vec![
             option(
                 t("لغة التطبيق", "App language"),
                 t("لغة الأزرار والنصوص. لغة السماع والرد من صفحة الصوت.", "The language of buttons and texts. What it hears and answers is set under Voice."),
@@ -1330,7 +1382,21 @@ impl App {
                 t("تجارب متحركة للأوامر اللي يقدر يسويها.", "Moving examples of what it can do."),
                 solid(t("عرضها", "Show it"), LINE, Some(Msg::Intro)),
             ),
-        ])
+        ]);
+        let approve = group(Some(t("متى يطلب موافقتك", "When it asks you first")), vec![
+            option(
+                t("قبل الدفع والشراء", "Before paying and buying"),
+                t("تجاوب بزر الشريط أو بالصوت: نعم أو لا.", "Answer on the bar or by voice: yes or no."),
+                asks(0, "pay"),
+            ),
+            option(t("قبل الحذف", "Before deleting"), t("ملفات ورسايل وبرامج، وأي زر حذف.", "Files, messages, programs, and any delete button."), asks(1, "delete")),
+            option(
+                t("قبل الإرسال والنشر", "Before sending and posting"),
+                t("إذا طفيته يرسل على طول. ويسألك بس إذا ما تأكد إن المحادثة هي الصح.", "When off, it sends at once. It still asks when it is not sure that the chat is the right one."),
+                asks(2, "send"),
+            ),
+        ]);
+        column![first, approve].spacing(16).into()
     }
 
     fn voice(&self) -> Element<'_, Msg> {
@@ -1458,11 +1524,7 @@ impl App {
                     t("أكثر يعني يلاحظ الحركة، لكن القرار أبطأ.", "More shows it movement, but every decision takes longer."),
                     segments(frames.iter().map(|f| (f.0.as_str(), f.1, f.2.clone())).collect()),
                 ),
-                option(
-                    t("حجم KV كاش", "KV cache"),
-                    t("ذاكرة الموديل أثناء العمل. أكبر ياخذ من ذاكرة الكرت.", "The model's memory while it works. More takes memory of the graphics card."),
-                    segments(kv.to_vec()),
-                ),
+                self.kv_option(segments(kv.to_vec())),
             ]),
             group(Some(t("أثناء التنفيذ", "While it works")), vec![
                 option(
@@ -1479,6 +1541,28 @@ impl App {
         ]
         .spacing(16)
         .into()
+    }
+
+    /// The size of the memory of the model, with a word when the chosen one does not suit the card or the model.
+    fn kv_option<'a>(&self, choices: Element<'a, Msg>) -> Element<'a, Msg> {
+        let s = &self.status;
+        let gb = |mb: u64| mb as f32 / 1024.0;
+        let k = s.kv_cache_tokens / 1024;
+        let (about, color) = if let Some((on, all)) = s.kv_over.filter(|_| k >= 8) {
+            (
+                format!("{} {:.1} {} {:.1} {}", t("ما كفاه الكرت:", "Too large for the card:"), gb(on), t("من", "of"), gb(all), t("جيجا بس عليه، فبيصير أبطأ. اختر أصغر.", "GB are on it, so it gets slower. Take a smaller one.")),
+                WARN,
+            )
+        } else if s.kv_limit > 0 && s.kv_cache_tokens > s.kv_limit {
+            (format!("{} {}K{}", t("موديلك أقصاه", "Your model takes at most"), s.kv_limit / 1024, t("، والزيادة ما تنفع.", ", more does nothing.")), WARN)
+        } else if s.kv_shared {
+            (t("الموديل المباشر معه على الكرت، فياخذ 4K بس عشان يكفي الاثنين.", "The live model is on the card too, so only 4K are used to fit both.").to_string(), WARN)
+        } else if k > 16 {
+            (t("أكبر من اللي يحتاجه عادة (8K). ياخذ ذاكرة أكثر وما يخليه أسرع ولا أذكى.", "More than it usually needs (8K). It takes more memory and makes it neither faster nor smarter.").to_string(), WARN)
+        } else {
+            (t("ذاكرة الموديل أثناء العمل. أكبر ياخذ من ذاكرة الكرت. الأفضل 8K.", "The model's memory while it works. More takes memory of the graphics card. 8K is best.").to_string(), MUTED)
+        };
+        option_colored(t("حجم KV كاش", "KV cache"), &about, color, choices)
     }
 
     fn memory(&self) -> Element<'_, Msg> {
@@ -1514,6 +1598,11 @@ impl App {
                 toggle(s.use_memory, Msg::Post("/api/memory/toggle", json!({}))),
             )]),
             card(list),
+            group(None, vec![option(
+                &format!("{} {}", t("الطرق المحفوظة:", "Kept ways:"), s.ways),
+                t("إذا نجح أمر يحفظ خطواته، والمرة الجاية يسويه أسرع ويتأكد عند كل ضغطة. إذا تغير شي يوقف الطريق ويفكر من جديد.", "When a command works, its steps are kept and the next time is faster, with a look at every press. When something changed, it stops and thinks again."),
+                tight(if s.ways > 0 { self.delete(t("مسح الطرق", "Clear the ways"), "ways:all".into(), "/api/ways/clear", json!({})) } else { Vec::new() }),
+            )]),
         ]
         .spacing(16)
         .into()
@@ -1819,6 +1908,22 @@ fn item_marked<'a>(name: String, about: String, mark: Option<(Color, &str)>, act
         .into()
 }
 
+/// What the new version brings, until it is read.
+fn news<'a>(n: &crate::update::News) -> Element<'a, Msg> {
+    let head = format!("{} {}", t("تحدث SkyRust إلى الإصدار", "SkyRust was updated to version"), n.version);
+    let mut col = Column::new().spacing(9).push(across(vec![
+        container(bold(&head, 17.0)).width(Length::Fill).align_x(start()).into(),
+        solid(t("تمام", "Got it"), ACCENT, Some(Msg::Post("/api/update/seen", json!({})))),
+    ]));
+    for l in if english() { &n.en } else { &n.ar } {
+        col = col.push(match l.strip_prefix("# ") {
+            Some(h) => line(h, 14.0, GOOD),
+            None => line(&if english() { format!("•  {l}") } else { format!("\u{200F}•  {l}") }, 14.0, TEXT),
+        });
+    }
+    card(col)
+}
+
 fn banner<'a>(msg: &str, color: Color, action: Option<(&str, Msg)>) -> Element<'a, Msg> {
     let mut parts: Vec<Element<'a, Msg>> = vec![line(msg, 14.0, color).into()];
     if let Some((label, m)) = action {
@@ -2033,7 +2138,7 @@ mod tests {
             ("welcome", Page::Commands, Tab::General, 740.0),
             ("commands", Page::Commands, Tab::General, 900.0),
             ("models", Page::Models, Tab::General, 1500.0),
-            ("general", Page::Settings, Tab::General, 740.0),
+            ("general", Page::Settings, Tab::General, 1300.0),
             ("voice", Page::Settings, Tab::Voice, 860.0),
             ("screen", Page::Settings, Tab::Screen, 960.0),
             ("memory", Page::Settings, Tab::Memory, 740.0),
@@ -2156,6 +2261,7 @@ mod tests {
             app.status.frames_per_step = 1;
             assert_eq!(posts(&app, "30"), Some(("/api/fps", json!({ "target_fps": 30, "frames_per_step": 1 }))));
             assert_eq!(posts(&app, "16K"), Some(("/api/kv-cache", json!({ "tokens": 16384 }))));
+            assert_eq!(posts(&app, "128K"), Some(("/api/kv-cache", json!({ "tokens": 131_072 }))));
             assert_eq!(posts(&app, "4"), Some(("/api/fps", json!({ "target_fps": 2.0, "frames_per_step": 4 }))));
         }
     }

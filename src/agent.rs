@@ -13,6 +13,7 @@ mod pages;
 mod picking;
 mod plans;
 mod pointing;
+mod replay;
 mod rounds;
 mod state;
 mod tabs_words;
@@ -28,6 +29,7 @@ pub use direct::*;
 pub use drawing::*;
 pub use eyes::*;
 use jobs::*;
+pub use jobs::{ask_danger, danger_question, danger_refused, keeps_questions};
 use language::*;
 use learning::*;
 use messages::*;
@@ -37,6 +39,7 @@ use pages::*;
 use picking::*;
 use plans::*;
 pub use pointing::*;
+use replay::*;
 pub use rounds::*;
 use tabs_words::*;
 use talking::*;
@@ -165,6 +168,10 @@ pub struct StatusSnapshot {
     pub target_fps: f32,
     pub frames_per_step: usize,
     pub kv_cache_tokens: u32,
+    /// The most the chosen model can hold, 0 = not known.
+    pub kv_limit: u32,
+    /// A live model is on the card as well, and the size is kept small for it.
+    pub kv_shared: bool,
     pub model: String,
     pub desktop_model: String,
     pub game_model: String,
@@ -176,6 +183,18 @@ pub struct StatusSnapshot {
     pub task_queue: Vec<QueuedTask>,
     pub memories: Vec<MemoryItem>,
     pub use_memory: bool,
+    /// Ways that worked and are kept.
+    pub ways: usize,
+    /// Asks before paying, deleting, sending.
+    pub asks: [bool; 3],
+    /// The question that waits for a yes or no, in Arabic and English.
+    pub question: Option<(String, String)>,
+    /// A newer version that is out and has to be fetched by hand.
+    pub newer: Option<String>,
+    /// One that is downloaded and takes over when the program is closed.
+    pub ready: Option<String>,
+    /// What the version that was just installed brings.
+    pub news: Option<crate::update::News>,
     pub live_alone: bool,
     pub free_model: bool,
     pub translate: bool,
@@ -228,6 +247,8 @@ pub struct InnerState {
     pub target_fps: f32,
     pub frames_per_step: usize,
     pub kv_cache_tokens: u32,
+    /// A model and the most tokens it can hold.
+    pub model_limit: (String, u32),
     pub desktop_res: (u32, u32),
     pub game_res: (u32, u32),
     pub desktop_model: String,

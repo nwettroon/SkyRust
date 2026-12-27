@@ -338,7 +338,7 @@ pub(super) async fn ask_mind(state: &Arc<AppState>, messages: serde_json::Value,
         });
         // The same size as for pictures, or Ollama loads the model again. Next to the live model the card is nearly full.
         let size = state.ctx_beside_live(g.kv_cache_tokens);
-        (model, if size == 0 { 4096 } else { size.clamp(2048, 16384) })
+        (model, if size == 0 { 4096 } else { crate::llama_rt::size(size) })
     };
     let answer = match model {
         Some(m) => state.ollama.say(&m, &messages, form, num_ctx).await,

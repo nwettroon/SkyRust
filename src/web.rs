@@ -101,6 +101,12 @@ pub fn build_router(ctx: WebCtx) -> Router {
         .route("/api/translate", post(api_translate))
         .route("/api/auto", post(api_auto))
         .route("/api/rest-look", post(api_rest_look))
+        .route("/api/ask-danger", post(api_ask_danger))
+        .route("/api/update/restart", post(api_update_restart))
+        .route("/api/update/seen", post(api_update_seen))
+        .route("/api/trial/hear", post(api_trial_hear))
+        .route("/api/ways/clear", post(api_ways_clear))
+        .route("/api/update/open", post(api_update_open))
         .route("/api/voice/supertonic", post(api_supertonic))
         .route("/api/look", post(api_look))
         .route("/api/voice/direct", post(api_voice_direct))
@@ -194,7 +200,7 @@ async fn api_quit(State(ctx): State<WebCtx>) -> Json<serde_json::Value> {
             *lm = None; // drops LlamaServerManager, killing llama-server.exe cleanly
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        std::process::exit(0);
+        crate::update::leave();
     });
     Json(serde_json::json!({ "ok": true }))
 }
@@ -817,6 +823,49 @@ async fn api_rest_look(State(ctx): State<WebCtx>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "rest_look": on }))
 }
 
+/// Only in builds for trying things out: a recording instead of the microphone.
+async fn api_trial_hear(State(ctx): State<WebCtx>, Json(req): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    let wav = if cfg!(debug_assertions) { req["file"].as_str().and_then(|f| std::fs::read(f).ok()) } else { None };
+    let ok = wav.is_some();
+    if let Some(wav) = wav {
+        process_voice_wav(ctx.state.clone(), wav, false).await;
+    }
+    Json(serde_json::json!({ "ok": ok }))
+}
+
+async fn api_ask_danger(State(ctx): State<WebCtx>, Json(req): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    let Some(kind) = req["what"].as_str().and_then(crate::danger::Kind::named) else {
+        return Json(serde_json::json!({ "ok": false }));
+    };
+    let on = !kind.asks();
+    ctx.state.set_ask_danger(kind, on).await;
+    Json(serde_json::json!({ "ok": true, "on": on }))
+}
+
+async fn api_ways_clear(State(ctx): State<WebCtx>) -> Json<serde_json::Value> {
+    crate::ways::clear();
+    ctx.state.push_log("info", "🧠 مسحت كل الطرق المحفوظة.").await;
+    Json(serde_json::json!({ "ok": true }))
+}
+
+/// The page with the newer version, in the browser of the user.
+async fn api_update_open() -> Json<serde_json::Value> {
+    use std::os::windows::process::CommandExt;
+    let ok = std::process::Command::new("cmd").args(["/C", "start", "", crate::update::PAGE]).creation_flags(0x0800_0000).spawn().is_ok();
+    Json(serde_json::json!({ "ok": ok }))
+}
+
+/// Ends the program and starts it again, with the new version if one is waiting.
+async fn api_update_restart(ctx: State<WebCtx>) -> Json<serde_json::Value> {
+    crate::update::again();
+    api_quit(ctx).await
+}
+
+async fn api_update_seen() -> Json<serde_json::Value> {
+    crate::update::seen();
+    Json(serde_json::json!({ "ok": true }))
+}
+
 async fn api_translate(State(ctx): State<WebCtx>) -> Json<serde_json::Value> {
     let on = !ctx.state.translate.load(Ordering::Relaxed);
     ctx.state.set_translate(on).await;
@@ -1322,6 +1371,8 @@ async fn hear_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) 
         return;
     }
     state.look_ahead();
+    // Kept only while a yes or no is waited for
+    let spare = state.asks_danger().then(|| wav_16k.clone());
     // Direct voice-to-action on Llama Omni (bypasses Whisper STT completely — 0ms STT!)
     let during_long = from_vad && state.long_task_running();
     if state.llama_mode_flag.load(Ordering::Relaxed) && state.llama_omni.health_check().await {
@@ -1362,7 +1413,7 @@ async fn hear_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) 
             match state.llama_omni.look(prompt, &[], Some(&wav_16k), &schema).await {
                 Ok(v) => {
                     let heard = v["text"].as_str().unwrap_or_default().to_string();
-                    act_on_heard(state, heard, started.elapsed().as_millis(), from_vad, during_long).await;
+                    act_on_heard(state, heard, started.elapsed().as_millis(), from_vad, during_long, spare).await;
                 }
                 Err(_) => state.start_voice_omni_task(wav_16k).await,
             }
@@ -1375,7 +1426,7 @@ async fn hear_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) 
     if from_vad {
         let cur_gen = crate::voice::current_vad_gen();
         if let Some((heard, wait_ms)) = take_speculative_result(cur_gen).await {
-            act_on_heard(state, heard, wait_ms, from_vad, during_long).await;
+            act_on_heard(state, heard, wait_ms, from_vad, during_long, spare).await;
             return;
         }
     }
@@ -1384,7 +1435,7 @@ async fn hear_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) 
         // Told that it is Arabic it also writes the English words in between; the other way round it does not
         match tokio::task::spawn_blocking(move || crate::cohere::hear(&sound, hears != "en")).await {
             Ok(Ok((heard, ms))) if !heard.is_empty() => {
-                act_on_heard(state, heard, ms, from_vad, during_long).await;
+                act_on_heard(state, heard, ms, from_vad, during_long, spare).await;
                 return;
             }
             Ok(Err(e)) => state.push_log("warn", format!("Cohere: {e}")).await,
@@ -1395,7 +1446,7 @@ async fn hear_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) 
         let sound = wav_16k.clone();
         match tokio::task::spawn_blocking(move || crate::nemotron::hear(&sound)).await {
             Ok(Ok((heard, ms))) if !heard.is_empty() => {
-                act_on_heard(state, heard, ms, from_vad, during_long).await;
+                act_on_heard(state, heard, ms, from_vad, during_long, spare).await;
                 return;
             }
             Ok(Err(e)) => state.push_log("warn", format!("Nemotron: {e}")).await,
@@ -1421,7 +1472,7 @@ async fn hear_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) 
         state.push_log("info", "🧠 جاري تحويل الصوت إلى نص...").await;
     }
     match state.stt.transcribe_in(wav_16k, state.whisper_language()).await {
-        Ok((heard, stt_ms)) => act_on_heard(state, heard, stt_ms, from_vad, during_long).await,
+        Ok((heard, stt_ms)) => act_on_heard(state, heard, stt_ms, from_vad, during_long, spare).await,
         Err(e) => {
             state
                 .push_log("error", format!("خطأ في Whisper STT: {e}"))
@@ -1430,9 +1481,23 @@ async fn hear_voice_wav(state: Arc<AppState>, wav_16k: Vec<u8>, from_vad: bool) 
     }
 }
 
+/// "نعم" to an open question while English is listened for comes out as something else: a short sound that is neither an
+/// answer nor a command is heard once more, as Arabic.
+async fn second_ear(state: &Arc<AppState>, heard: &str, sound: Option<Vec<u8>>) -> Option<String> {
+    let sound = sound?;
+    let other = sound.len() > 96_000 || is_whisper_hallucination(heard) || crate::intent::looks_like_command(heard) || crate::danger::yes_or_no(heard).is_some() || is_voice_stop_command(heard);
+    if other || !state.asks_danger() || !state.stt.health_check().await {
+        return None;
+    }
+    let text = state.stt.transcribe_in(sound, "ar").await.ok()?.0;
+    state.push_log("info", format!("👂 مرة ثانية بالعربي: «{text}»")).await;
+    crate::danger::yes_or_no(&text).is_some().then_some(text)
+}
+
 /// What was said, whoever wrote it down: an answer, "stop" or a new command.
-async fn act_on_heard(state: Arc<AppState>, heard: String, stt_ms: u128, from_vad: bool, during_long: bool) {
-    let text = crate::intent::fix_heard(&heard);
+async fn act_on_heard(state: Arc<AppState>, heard: String, stt_ms: u128, from_vad: bool, during_long: bool, sound: Option<Vec<u8>>) {
+    let again = second_ear(&state, &heard, sound).await;
+    let text = again.unwrap_or_else(|| crate::intent::fix_heard(&heard));
     if text != heard {
         state.push_log("info", format!("👂 سمعت «{heard}» وفهمتها «{text}»")).await;
     }
@@ -1448,11 +1513,19 @@ async fn act_on_heard(state: Arc<AppState>, heard: String, stt_ms: u128, from_va
     }
     if state.is_answer(&text) {
         state.tts.interrupt();
-        state.push_log("user", format!("🗣️ {text}")).await;
+        // That question writes the answer down itself
+        if !crate::danger::is_open() {
+            state.push_log("user", format!("🗣️ {text}")).await;
+        }
         state.start_task(text, None).await;
         return;
     }
     if from_vad && crate::intent::is_filler_speech(&text) {
+        return;
+    }
+    // Noise, a video or an unclear word leaves the question open; only a real command goes before it
+    if state.asks_danger() && !crate::intent::looks_like_command(&text) {
+        state.push_log("info", format!("👂 سمعت «{text}» والسؤال باقي. قل نعم أو لا.")).await;
         return;
     }
     if from_vad && crate::voice::is_echo(&text) {

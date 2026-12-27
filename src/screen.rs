@@ -809,6 +809,15 @@ pub fn capture_parts(rects: &[[i32; 4]], max_width: u32) -> Result<Vec<String>> 
     Ok(out)
 }
 
+/// The screen around a place in its real size, in grey, and where its corner lies. Blocking.
+pub fn capture_around(px: i32, py: i32, w: i32, h: i32) -> Option<(image::GrayImage, (i32, i32))> {
+    let m = monitor_of_point(px, py).unwrap_or_else(active_monitor_rect);
+    let (w, h) = (w.min(m[2] - m[0]), h.min(m[3] - m[1]));
+    let (x, y) = ((px - w / 2).clamp(m[0], m[2] - w), (py - h / 2).clamp(m[1], m[3] - h));
+    let frame = capture_view(w.max(2) as u32, h.max(2) as u32, 92, false, false, Some([x, y, x + w, y + h])).ok()?;
+    Some((image::load_from_memory(&frame.jpeg_bytes).ok()?.to_luma8(), (x, y)))
+}
+
 /// Captures a sharp crop around `(px, py)` (virtual screen pixels) with a subtle red crosshair at the
 /// missed click point so a VLM can inspect icons/buttons closely during zoom refinement.
 pub fn capture_zoom_crop(

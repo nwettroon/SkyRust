@@ -17,6 +17,8 @@ pub(super) enum Trouble {
     Page,
     /// It did not work; what the program said about it.
     Wrong(String),
+    /// Paying, deleting or sending: the last press waits for the user.
+    Danger(crate::danger::Held),
 }
 
 /// A job that needs the user. It is asked about when everything that does not hang on it is done.
@@ -225,6 +227,43 @@ pub(super) fn count_stand(stand: Stand) -> usize {
     BOARD.lock().unwrap().iter().filter(|b| b.1 == stand).count()
 }
 
+/// Before a press that cannot be taken back.
+pub async fn ask_danger(state: &Arc<AppState>, held: &crate::danger::Held) {
+    state.push_log("info", "✋ أحتاج موافقتك قبل ما أضغط.").await;
+    let (ar, en) = (held.question(true), held.question(false));
+    answer(state, state.language().await, ar, en).await;
+}
+
+/// The user said no, or nothing at all: the task ends there, so that it does not look for another way to the same thing.
+pub async fn danger_refused(state: &Arc<AppState>, said: Option<bool>) {
+    state.task_gen.fetch_add(1, Ordering::SeqCst);
+    state.running_flag.store(false, Ordering::SeqCst);
+    WAITING.lock().unwrap().take();
+    REST.store(false, Ordering::SeqCst);
+    let (ar, en) = match said {
+        Some(false) => ("تمام، ما سويتها ووقفت.", "Okay, I did not do it and stopped."),
+        Some(true) => ("تغيرت الشاشة وما عاد أشوف نفس الزر، فما ضغطت شي.", "The screen changed and I no longer see the same button, so I pressed nothing."),
+        None => ("ما رديت علي، فما ضغطت شي ووقفت.", "You did not answer, so I pressed nothing and stopped."),
+    };
+    note_did("you asked before something that cannot be taken back, and did not do it");
+    answer(state, state.language().await, ar.into(), en.into()).await;
+}
+
+/// The question before a press that waits for the user, in Arabic and English.
+pub fn danger_question() -> Option<(String, String)> {
+    if let (Some(ar), Some(en)) = (crate::danger::question(true), crate::danger::question(false)) {
+        return Some((ar, en));
+    }
+    match &CURRENT.lock().unwrap().as_ref().filter(|c| c.asked.elapsed() < PICK_WAIT)?.trouble {
+        Trouble::Danger(h) => Some((h.question(true), h.question(false))),
+        _ => None,
+    }
+}
+
+pub fn keeps_questions(state: &AppState) -> bool {
+    asks_later(state)
+}
+
 pub(super) fn asks_later(state: &AppState) -> bool {
     let task = KEEPS_QUESTIONS.load(Ordering::SeqCst);
     task != 0 && task == state.task_gen.load(Ordering::SeqCst)
@@ -232,7 +271,7 @@ pub(super) fn asks_later(state: &AppState) -> bool {
 
 /// A question about the last step is open.
 pub(super) fn has_question(state: &AppState) -> bool {
-    state.pending_pick.lock().unwrap().is_some() || MEANT.lock().unwrap().is_some()
+    state.pending_pick.lock().unwrap().is_some() || MEANT.lock().unwrap().is_some() || crate::danger::is_held()
 }
 
 /// A window, and in a browser the tab, to come back to.
@@ -410,6 +449,7 @@ pub(super) async fn ask_next(state: &Arc<AppState>, my_gen: u64) {
             *MEANT.lock().unwrap() = Some((Instant::now(), command.clone()));
             answer(state, lang, format!("{ar}تقصد «{command}»؟ قل نعم أو لا."), format!("{en}do you mean \"{command}\"? Say yes or no.")).await;
         }
+        Trouble::Danger(held) => answer(state, lang, format!("{ar}{}", held.question(true)), format!("{en}{}", held.question(false))).await,
         Trouble::Page => answer(state, lang, format!("{ar}فيه شي بالصفحة لازم تسويه أنت. خلصه وقل «كمل»."), format!("{en}something on the page is for you to do. Do it, then say continue.")).await,
         Trouble::Wrong(why) => {
             let why = match (why.is_empty(), lang) {
@@ -441,6 +481,22 @@ pub(super) async fn resume(state: &Arc<AppState>, my_gen: u64, later: Later, ret
     let mut works = true;
     if let Some(text) = retry {
         works = run_job(state, my_gen, (number, text), &[]).await;
+    } else if let Trouble::Danger(held) = &later.trouble {
+        // The one press that was put off
+        let (st, held, speed) = (state.clone(), held.clone(), state.inner.read().await.cursor_speed);
+        let name = held.label.clone();
+        let pressed = tokio::task::spawn_blocking(move || {
+            let profile = MotionProfile { is_game: false, urgency: Urgency::Normal, speed, is_precision: false };
+            crate::danger::press(&held, &mut st.hand(), profile, &st.stop_flag)
+        });
+        works = pressed.await.unwrap_or(false);
+        if works {
+            state.push_log("step", format!("⚡ وافقت، فضغطت: {name}")).await;
+        } else {
+            answer(state, state.language().await, "تغيرت الشاشة وما عاد أشوف نفس الزر، فما ضغطت شي.".into(), "The screen changed and I no longer see the same button, so I pressed nothing.".into()).await;
+            set_stand(state, number, Stand::Left).await;
+            return ask_next(state, my_gen).await;
+        }
     }
     if let (true, Some((_, whole, acts))) = (works && !is_cancelled(state, my_gen), later.rest.clone()) {
         KEEPS_QUESTIONS.store(my_gen, Ordering::SeqCst);
@@ -480,6 +536,7 @@ pub(super) async fn clear_question(state: &AppState) {
     state.step_failed.store(false, Ordering::Relaxed);
     WAITING.lock().unwrap().take();
     STUCK.lock().unwrap().take();
+    crate::danger::forget();
     MEANT.lock().unwrap().take();
     state.pending_pick.lock().unwrap().take();
     state.inner.write().await.last_reply.clear();
@@ -577,12 +634,14 @@ pub(super) async fn note_outcome(state: &Arc<AppState>, my_gen: u64, job: &Job, 
     let meant = MEANT.lock().unwrap().take().map(|m| m.1);
     let rest = WAITING.lock().unwrap().take();
     let stopped = STUCK.lock().unwrap().take();
+    let held = crate::danger::take_held();
     // The steps ran, but did they do what was asked?
-    let missing = if ok && pick.is_none() && meant.is_none() && rest.is_none() { still_missing(state, my_gen, &job.1).await } else { None };
+    let missing = if ok && held.is_none() && pick.is_none() && meant.is_none() && rest.is_none() { still_missing(state, my_gen, &job.1).await } else { None };
     if is_cancelled(state, my_gen) {
         return false;
     }
     let trouble = match (pick, meant) {
+        _ if held.is_some() => held.map_or(Trouble::Page, Trouble::Danger),
         (Some(p), _) => Trouble::Pick(p),
         (_, Some(m)) => Trouble::Meant(m),
         _ if rest.is_some() => Trouble::Page,

@@ -33,11 +33,19 @@ fn llama_req_lock() -> &'static tokio::sync::Mutex<()> {
     LLAMA_REQ_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// The largest memory of a model that can be chosen.
+pub const MOST: u32 = 131_072;
+
+/// A chosen size as it is asked for.
+pub fn size(tokens: u32) -> u32 {
+    tokens.clamp(2048, MOST)
+}
+
 pub fn normalize_kv_cache_tokens(tokens: u32) -> u32 {
     if tokens == 0 {
         0
     } else {
-        tokens.clamp(2048, 16384)
+        size(tokens)
     }
 }
 
@@ -137,7 +145,7 @@ fn all_resolved_llama_models() -> Vec<ResolvedLlamaModel> {
                 id: "lfm3-omni-2b-q8".to_string(),
                 label: "⚡ LFM3-Omni-2B (Q8_0 — سريع + نطق 24kHz)".to_string(),
                 supports_tts: true,
-                max_ctx: 16384,
+                max_ctx: MOST,
             },
             disable_reasoning: true,
         });
@@ -153,7 +161,7 @@ fn all_resolved_llama_models() -> Vec<ResolvedLlamaModel> {
                 id: "lfm3-omni-2b-q4".to_string(),
                 label: "⚡ LFM3-Omni-2B (Q4_K_M — أخف VRAM + نطق 24kHz)".to_string(),
                 supports_tts: true,
-                max_ctx: 16384,
+                max_ctx: MOST,
             },
             disable_reasoning: true,
         });
@@ -556,6 +564,10 @@ impl LlamaOmniClient {
             } else {
                 format!("\nCursor(0..1000): {at}")
             });
+        }
+        // With a recording there is no goal above it
+        if mode != AgentMode::Game && audio_wav_16k.is_none() {
+            prompt_text.push_str(crate::ollama::FROM_THE_USER);
         }
         prompt_text.push_str(&format!("\nRecent actions:\n{history_block}"));
 
@@ -1013,8 +1025,8 @@ mod tests {
         assert_eq!(llama_ctx_and_ram(8192), (8192, 256));
         assert_eq!(llama_ctx_and_ram(16384), (16384, 256));
 
-        assert_eq!(normalize_kv_cache_tokens(99999), 16384);
-        assert_eq!(llama_ctx_and_ram(99999), (16384, 256));
+        assert_eq!(normalize_kv_cache_tokens(999_999), 131_072);
+        assert_eq!(llama_ctx_and_ram(65536), (65536, 256));
     }
 
     #[test]

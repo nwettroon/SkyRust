@@ -34,6 +34,10 @@ pub struct Prefs {
     pub translate: Option<bool>,
     pub eyes: Option<u8>,
     pub rest_look: Option<bool>,
+    /// A question before paying, before deleting and before sending.
+    pub ask_pay: Option<bool>,
+    pub ask_delete: Option<bool>,
+    pub ask_send: Option<bool>,
     pub nemotron: Option<bool>,
     pub cohere: Option<bool>,
     /// Replies are spoken by Supertonic.
@@ -50,10 +54,7 @@ pub struct Prefs {
 
 impl Prefs {
     pub fn load() -> Self {
-        std::fs::read_to_string(FILE)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        crate::keep::load(FILE).unwrap_or_default()
     }
 
     pub fn apply(self, c: &mut Config) {
@@ -87,9 +88,7 @@ pub fn update(change: impl FnOnce(&mut Prefs)) {
     let mut p = Prefs::load();
     change(&mut p);
     if let Ok(s) = serde_json::to_string_pretty(&p) {
-        if let Err(e) = std::fs::write(FILE, s) {
-            tracing::warn!("could not save {FILE}: {e}");
-        }
+        crate::keep::save_or_say(FILE, &s);
     }
 }
 

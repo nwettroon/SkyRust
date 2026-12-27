@@ -219,7 +219,7 @@ pub(super) async fn to_english(state: &Arc<AppState>, said: &str) -> Option<Stri
         let g = state.inner.read().await;
         // The size every other request has, or Ollama loads the model again
         let size = state.ctx_beside_live(g.kv_cache_tokens);
-        if size == 0 { 4096 } else { size.clamp(2048, 16384) }
+        if size == 0 { 4096 } else { crate::llama_rt::size(size) }
     };
     let ask = serde_json::json!([{ "role": "system", "content": crate::brain::TRANSLATE }, { "role": "user", "content": said }]);
     let form = serde_json::json!({ "type": "object", "properties": { "english": { "type": "string" } }, "required": ["english"] });

@@ -198,6 +198,8 @@ impl Deferral {
 pub struct ExecReport {
     pub last_click: Option<(i32, i32)>,
     pub summaries: Vec<String>,
+    /// The same as they were really pressed.
+    pub ran: Vec<Action>,
     pub dropped: Vec<String>,
     /// The searched text was typed and Enter was pressed afterwards in this same step.
     pub submitted_search: bool,
@@ -491,6 +493,7 @@ impl GuardedExecutor {
         }
         self.guard.record(act);
         self.report.summaries.push(act.summary());
+        self.report.ran.push(act.clone());
         if !is_neutral(act) {
             self.prev = Some(act.clone());
         }

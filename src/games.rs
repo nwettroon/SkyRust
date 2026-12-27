@@ -4,7 +4,6 @@
 use crate::input::Action;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 /// Left, top, right, bottom in screen pixels.
@@ -198,7 +197,7 @@ pub fn load(name: &str) -> Game {
 }
 
 fn all() -> BTreeMap<String, Game> {
-    std::fs::read_to_string(PathBuf::from(FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    crate::keep::load(FILE).unwrap_or_default()
 }
 
 pub fn save(name: &str, game: &Game) {
@@ -208,7 +207,7 @@ pub fn save(name: &str, game: &Game) {
     let mut games = all();
     games.insert(name.to_string(), game.clone());
     if let Ok(t) = serde_json::to_string_pretty(&games) {
-        let _ = std::fs::write(FILE, t);
+        crate::keep::save_or_say(FILE, &t);
     }
 }
 

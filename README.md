@@ -24,7 +24,7 @@
 | "open notepad and write doctor at five" | Two steps, done in order |
 | "set the computer volume to 30" | Volume, brightness, Bluetooth, settings |
 | "what do you see on my screen" | Looks and tells you |
-| "send a message to Sara that I am late" | Finds the chat, checks that it is hers, then sends |
+| "send a message to Sara that I am late" | Finds the chat, checks that it is hers, asks you, then sends |
 | "split the screen between Chrome and Discord" | Puts open windows side by side, in corners, or all in a grid |
 | "make the browser 30 percent wider" | Any size: a little, a lot, a percentage, or 900 by 600 |
 | "sort my desktop icons" | By type, name, date or size. "Put them back" undoes it, for windows too |
@@ -39,7 +39,10 @@ It understands **English and Arabic**, by voice or text. It can also play some 3
 
 - **It stays on your PC.** The model runs through [Ollama](https://ollama.com) on your own graphics card. After the first download it works offline (web searches of course need the internet).
 - **It checks before it acts.** A message goes out only when the open chat shows the right name. If SkyRust is not sure, it writes the message and asks you.
-- **It is light.** One Rust program of about 25 MB, no Electron, no browser engine, and the window takes no graphics memory away from the model.
+- **It asks first.** Before paying, deleting or sending it stops and waits for your yes, by button or voice. You choose in Settings which of the three it asks about.
+- **It gets faster.** What worked once is done the same way again without thinking about every step, and it stops as soon as the screen looks different.
+- **It keeps itself up to date.** A new version is downloaded and checked in the background, and installed when you close the app.
+- **It is light.** One Rust program of about 30 MB, no Electron, no browser engine, and the window takes no graphics memory away from the model.
 - **You can always stop it.** Press `F9`, say "stop", or push the mouse into the top left corner.
 
 ## Get started
@@ -78,7 +81,7 @@ Small local models make mistakes. We asked both for 171 commands in English and 
 |---|---|---|
 | Understood | 164 of 171 | 154 of 171 |
 
-This is our own list, written while building SkyRust, and it measures understanding, not every click on every program. So keep an eye on it, and do not use it for anything that cannot be undone.
+This is our own list, written while building SkyRust, and it measures understanding, not every click on every program. So keep an eye on it, and do not use it for anything that cannot be undone. The question before paying, deleting and sending is a help, not a guarantee: it goes by the words on the button.
 
 ## How it works
 
@@ -103,6 +106,8 @@ Known commands never wait for the model. For the rest, the names of buttons come
 | `src/brain.rs`, `src/brain.txt` | Turns words into steps |
 | `src/sense.rs`, `src/message.rs` | Checks what the model said |
 | `src/uia.rs`, `src/target.rs` | Finds things on the screen |
+| `src/danger.rs` | Asks before paying, deleting and sending |
+| `src/ways.rs`, `src/agent/replay.rs` | Remembers ways that worked |
 | `src/tile.rs`, `src/desk.rs` | Arranges windows and desktop icons |
 | `src/gui.rs`, `src/intro.rs` | The window and the introduction |
 | `src/voice.rs`, `src/nemotron.rs`, `src/supertonic.rs` | Hearing and speaking |

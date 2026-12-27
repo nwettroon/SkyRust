@@ -525,6 +525,66 @@ pub fn name_at(x: i32, y: i32) -> Option<String> {
     unsafe { e.CurrentName().ok() }.map(|n| n.to_string()).filter(|n| !n.trim().is_empty())
 }
 
+/// The thing under a place of the screen, or that has the keyboard.
+#[derive(Debug, Clone, Default)]
+pub struct Under {
+    pub name: String,
+    /// A real button or menu entry, and no text that only lies there.
+    pub button: bool,
+    /// Something is written into it.
+    pub field: bool,
+    /// Only a surface: what lies on it, like in a game, has no name of its own.
+    pub surface: bool,
+}
+
+unsafe fn about(e: &IUIAutomationElement) -> Under {
+    let kind = e.CurrentControlType().unwrap_or_default();
+    Under {
+        name: e.CurrentName().map(|n| n.to_string()).unwrap_or_default().trim().to_string(),
+        button: [UIA_ButtonControlTypeId, UIA_MenuItemControlTypeId, UIA_SplitButtonControlTypeId].contains(&kind),
+        field: [UIA_EditControlTypeId, UIA_DocumentControlTypeId, UIA_ComboBoxControlTypeId].contains(&kind),
+        surface: [UIA_DocumentControlTypeId, UIA_WindowControlTypeId, UIA_PaneControlTypeId, UIA_CustomControlTypeId, UIA_ImageControlTypeId, UIA_GroupControlTypeId].contains(&kind),
+    }
+}
+
+/// What a click at this place (0 to 1000) presses: the words inside a button belong to it. Blocking.
+pub fn under(x: i32, y: i32) -> Option<Under> {
+    let (px, py) = crate::screen::norm_to_px(x, y);
+    unsafe {
+        let uia = connect()?;
+        let mut e = uia.ElementFromPoint(POINT { x: px, y: py }).ok()?;
+        let first = about(&e);
+        if first.button || first.field {
+            return Some(first);
+        }
+        let walker = uia.ControlViewWalker().ok()?;
+        for _ in 0..3 {
+            let Ok(up) = walker.GetParentElement(&e) else { break };
+            let u = about(&up);
+            if u.button && !u.name.is_empty() {
+                return Some(u);
+            }
+            e = up;
+        }
+        Some(first)
+    }
+}
+
+/// What gets the keys now. Blocking.
+pub fn focused() -> Option<Under> {
+    unsafe { Some(about(&connect()?.GetFocusedElement().ok()?)) }
+}
+
+/// A window that takes commands in lines.
+pub fn is_console(window: isize) -> bool {
+    matches!(exe_name(HWND(window as *mut _)).as_str(), "cmd" | "powershell" | "pwsh" | "windowsterminal" | "conhost" | "openconsole" | "wt" | "bash" | "mintty" | "wsl")
+}
+
+/// A folder or the desktop gets the keys.
+pub fn front_is_shell() -> bool {
+    front_window().is_none() || front_folder().is_some_and(|f| is_in_front(f.0)) || front_program("explorer").is_some()
+}
+
 /// The YouTube window closest to the front, when no other browser window is before it.
 pub fn front_youtube() -> Option<isize> {
     let w = top_windows().into_iter().find(|w| crate::intent::is_browser_title(&w.title))?;
@@ -661,6 +721,11 @@ fn reaches(hwnd: HWND, x: i32, y: i32) -> bool {
         let hit = WindowFromPoint(POINT { x, y });
         GetAncestor(hit, GA_ROOT) == hwnd
     }
+}
+
+/// Whether this place belongs to the window and nothing lies over it.
+pub fn is_front_at(window: isize, (x, y): (i32, i32)) -> bool {
+    reaches(HWND(window as *mut _), x, y)
 }
 
 unsafe fn read_items(

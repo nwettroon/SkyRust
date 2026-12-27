@@ -98,6 +98,64 @@ pub(super) fn scrolls(delta: i32, (x, y): (i32, i32), times: u32) -> Vec<Action>
     out
 }
 
+/// These only turn the wheel, all the same way: `true` = up.
+pub(super) fn only_scrolls(actions: &[Action]) -> Option<bool> {
+    let mut up = None;
+    for a in actions {
+        match a {
+            Action::Scroll { delta, .. } if *delta != 0 && up.is_none_or(|u| u == (*delta > 0)) => up = Some(*delta > 0),
+            Action::Wait { .. } => {}
+            _ => return None,
+        }
+    }
+    up
+}
+
+/// Large enough for `crate::shift`.
+pub(super) const LOOK: (u32, u32) = (1280, 720);
+
+/// The screen for `crate::shift`. Blocking.
+pub(super) fn page_now((w, h): (u32, u32)) -> Option<crate::shift::Grey> {
+    crate::shift::Grey::read(&capture_jpeg_with_grid(w, h, 75, false, false).ok()?.jpeg_bytes)
+}
+
+/// Whether the page went up or down after the wheel was turned. It says yes as soon as that is seen, and no only
+/// when the screen has had time for it. None: it cannot be told.
+pub(super) async fn page_moved(state: &AppState, my_gen: u64, before: crate::shift::Grey, size: (u32, u32), up: bool) -> Option<bool> {
+    use crate::shift::{scrolled, Seen};
+    let before = Arc::new(before);
+    let mut last: Option<Arc<crate::shift::Grey>> = None;
+    for wait in [150, 200, 250, 250] {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        if is_cancelled(state, my_gen) {
+            return None;
+        }
+        let (b, earlier) = (before.clone(), last.clone());
+        let look = move || {
+            let now = page_now(size)?;
+            // What differs from the look before this one moves by itself, or the page has not come to rest yet
+            let seen = scrolled(&b, &now, earlier.as_deref(), up);
+            Some((seen, Arc::new(now)))
+        };
+        let (seen, now) = tokio::task::spawn_blocking(look).await.ok()??;
+        match seen {
+            Seen::Moved => return Some(true),
+            // Slow programs need a moment before anything happens
+            Seen::Still if wait == 250 => return Some(false),
+            Seen::New if last.is_some() => return None,
+            _ => last = Some(now),
+        }
+    }
+    None
+}
+pub(super) fn did_not_move(up: bool) -> (String, String) {
+    if up {
+        ("ما تحركت الصفحة، يمكن أنت في أولها.".into(), "The page did not move, it may be at its top.".into())
+    } else {
+        ("ما تحركت الصفحة، يمكن وصلت لآخرها.".into(), "The page did not move, it may be at its end.".into())
+    }
+}
+
 /// The words alone say exactly what to do, so nobody has to think about them.
 pub fn is_exact(goal: &str) -> bool {
     use crate::intent::{parse_combo, parse_select_text};
