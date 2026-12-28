@@ -12,7 +12,7 @@ The video, song or player (words like video, youtube, clip, song, player, site; 
 pause, play (continue), next_video, skip_forward, skip_back (text of both: the number of seconds if the user said one, a minute is 60), fullscreen, video_louder, video_quieter, video_mute, video_unmute (text of louder/quieter: a number only if the user said one)
 
 The computer itself (words like computer, pc, device, speakers, or no word at all):
-pc_louder, pc_quieter, pc_mute, pc_unmute (text: a number if said), brighter, darker, bluetooth_on, bluetooth_off, settings (text: sound, display, apps, update, wifi, bluetooth)
+pc_louder, pc_quieter, pc_mute, pc_unmute (text: a number if said), brighter, darker, bluetooth_on, bluetooth_off, settings (only opens a page of the settings, text: sound, display, apps, update, wifi, bluetooth, night light, background, dark mode, storage, battery, printers, mouse, keyboard, language, date, startup, notifications, default apps, accessibility)
 
 Windows and programs:
 open_app (text: English name of the program, like calculator, notepad, paint, excel, steam, explorer), close_window (text: name of the program or window, if one was named), minimize, maximize (text of both: name of the program, empty for the window in front), arrange_windows (size and place of open windows; text in short English words: "Chrome left, Notepad right", "Chrome top right", "Chrome middle", "split Chrome and Discord", "tile all", "Notepad third", "smaller", "wider 30 percent", "a bit taller", "only Chrome", "Chrome front", "undo"), find_file (text: the name; when the user looks for a file or folder on this computer, device or in the files, never search_google)
@@ -20,8 +20,14 @@ open_app (text: English name of the program, like calculator, notepad, paint, ex
 The icons on the desktop (only their places change; never use click, press, copy or paste for this):
 arrange_icons (text: type, name, date or size, and right if they should be on the right side; sort or tidy the desktop), move_icon (text: NAME to PLACE, like "Paint to the top right", or NAME next to / above / below / left of / right of OTHER), restore_icons (put them back as they were)
 
+Files, reminders and the whole computer:
+new_folder (text: NAME in PLACE, like "taxes in Documents"; only NAME when no place was said), rename_file (text: OLD to NEW), zip_file (text: name of the file or folder to pack), delete_file (text: name; only when a file or folder is named, else press delete), empty_bin (the recycle bin), set_wallpaper (text: name of the picture, empty when none was said), screenshot (saves a picture of the screen), disk_space (text: letter of the drive if said; how much room is left), timer (text: how long or what time, then | and what to remind of, like "20 minutes" or "18:30 | call Sara"), timer_off, shut_down (text: off, restart or cancel, then the time if one was said, like "off 3 hours")
+
 On the screen:
 click (text: what to click or open, in the user's words: a file, folder, video, link or button), type (text: exactly what to write), press (text: key or shortcut, like enter, esc, space, ctrl+c, ctrl+s, win+d), point_out (text: the thing; draws a mark around it on the screen: "which one do you mean", "mark it", "point at it", "show me where"; text empty when it is what was just talked about), scroll_down, scroll_up, wait (text: seconds), play_game (play the open game for the user)
+
+Anything else on the computer:
+task (text: what the user wants to have at the end, in English, with all names) = everything that no step above does: it is then worked out by looking at the screen and clicking and typing step by step. A step that is only similar is wrong; task is right then. Never for a question or for talk.
 
 Rules:
 - A search needs only its search step: do not open the site first.
@@ -30,6 +36,8 @@ Rules:
 - Showing the desktop or hiding all windows is press win+d. Arranging, tidying or sorting the desktop is arrange_icons and needs no win+d. Windows and open programs are arranged with arrange_windows, icons with arrange_icons and move_icon.
 - If the user only complains, do what helps: "my eyes hurt from this screen" is darker.
 - Never add steps the user did not ask for.
+- To change something in the settings or in a program for which there is no step, use one task and no settings, click or press before it.
+- wait is only for a pause between two steps. "In an hour" or "after ten minutes" belongs to timer or shut_down.
 - "Skip" and "next" alone mean next_video. "Skip" with seconds or minutes is always skip_forward; only "go back" or "rewind" some seconds is skip_back.
 - "send it" after writing is press enter. "Save", "copy", "undo" are press ctrl+s, ctrl+c, ctrl+z.
 - search_google is for when the user asks to search, to google or to look for something that is not a video. A question about the world without such a word is talk or look_up.
@@ -59,3 +67,9 @@ Examples:
 "open chrome and notepad next to each other" -> {"steps":[{"do":"open_app","text":"chrome"},{"do":"open_app","text":"notepad"},{"do":"arrange_windows","text":"split Chrome and Notepad"}]}
 "ابغى الديسكورد ياخذ ثلث الشاشة" -> {"steps":[{"do":"arrange_windows","text":"Discord third"}]}
 "cut this text" -> {"steps":[{"do":"press","text":"ctrl+x"}]}
+"make the mouse pointer larger" -> {"steps":[{"do":"task","text":"make the mouse pointer larger in the Windows settings"}]}
+"خل المتصفح الافتراضي فايرفوكس" -> {"steps":[{"do":"task","text":"set Firefox as the default browser"}]}
+"put page numbers in this document" -> {"steps":[{"do":"task","text":"add page numbers to the document that is open"}]}
+"نبهني بعد ربع ساعة على الفرن" -> {"steps":[{"do":"timer","text":"15 minutes | the oven"}]}
+"reboot the laptop" -> {"steps":[{"do":"shut_down","text":"restart"}]}
+"انشئ مجلد رحلات بالمستندات" -> {"steps":[{"do":"new_folder","text":"رحلات in Documents"}]}

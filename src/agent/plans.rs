@@ -106,7 +106,7 @@ pub(super) async fn run_plan(state: &Arc<AppState>, my_gen: u64, steps: Vec<Step
 pub(super) fn rounds_said(goal: &str, acts: &[crate::brain::Act], i: usize) -> u32 {
     let what = acts[i].what.as_str();
     // These have their own number, or mean nothing done twice
-    if what.starts_with("scroll_") || what.starts_with("skip_") || matches!(what, "talk" | "screen" | "look_up" | "wait" | "find_file" | "play_game" | "type" | "open_app" | "open_site" | "search_google" | "search_youtube") {
+    if what.starts_with("scroll_") || what.starts_with("skip_") || matches!(what, "talk" | "screen" | "look_up" | "wait" | "find_file" | "play_game" | "type" | "open_app" | "open_site" | "search_google" | "search_youtube" | "task") || crate::chores::STEPS.contains(&what) {
         return 1;
     }
     // The model already wrote it out

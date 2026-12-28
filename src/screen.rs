@@ -818,33 +818,37 @@ pub fn capture_around(px: i32, py: i32, w: i32, h: i32) -> Option<(image::GrayIm
     Some((image::load_from_memory(&frame.jpeg_bytes).ok()?.to_luma8(), (x, y)))
 }
 
-/// Captures a sharp crop around `(px, py)` (virtual screen pixels) with a subtle red crosshair at the
-/// missed click point so a VLM can inspect icons/buttons closely during zoom refinement.
-pub fn capture_zoom_crop(
-    px: i32,
-    py: i32,
-    crop_w: i32,
-    crop_h: i32,
-) -> Result<(String, [i32; 4], [i32; 4])> {
+/// The part of the screen around a place, `share` of its width and height, enlarged to at most 1920 pixels across.
+/// Gives the picture, the part, the monitor and the size of the picture. Blocking.
+pub fn capture_closer(px: i32, py: i32, share: f32) -> Result<(String, [i32; 4], [i32; 4], (u32, u32))> {
     let mon = monitor_of_point(px, py).unwrap_or_else(active_monitor_rect);
-    let cw = crop_w.clamp(120, (mon[2] - mon[0]).max(120));
-    let ch = crop_h.clamp(100, (mon[3] - mon[1]).max(100));
-    let x0 = (px - cw / 2).clamp(mon[0], (mon[2] - cw).max(mon[0]));
-    let y0 = (py - ch / 2).clamp(mon[1], (mon[3] - ch).max(mon[1]));
-    let crop = [x0, y0, (x0 + cw).min(mon[2]), (y0 + ch).min(mon[3])];
-    let frame = capture_view(
-        (crop[2] - crop[0]).max(2) as u32,
-        (crop[3] - crop[1]).max(2) as u32,
-        92,
-        false,
-        false,
-        Some(crop),
-    )?;
-    let mut img = image::load_from_memory(&frame.jpeg_bytes)?.to_rgb8();
-    draw_crosshair(&mut img, (px - crop[0]).clamp(0, cw - 1), (py - crop[1]).clamp(0, ch - 1), 10);
-    let mut bytes = Vec::with_capacity(32 * 1024);
-    JpegEncoder::new_with_quality(Cursor::new(&mut bytes), 90).encode_image(&img)?;
-    Ok((BASE64.encode(&bytes), crop, mon))
+    let (mw, mh) = (mon[2] - mon[0], mon[3] - mon[1]);
+    let (w, h) = (((mw as f32 * share) as i32).max(200).min(mw), ((mh as f32 * share) as i32).max(150).min(mh));
+    let (x, y) = ((px - w / 2).clamp(mon[0], mon[2] - w), (py - h / 2).clamp(mon[1], mon[3] - h));
+    let part = [x, y, x + w, y + h];
+    let frame = capture_view(w as u32, h as u32, 95, false, false, Some(part))?;
+    let (tw, th) = closer_size(w as u32, h as u32);
+    if (tw, th) == (w as u32, h as u32) {
+        return Ok((frame.base64, part, mon, (tw, th)));
+    }
+    let img = image::load_from_memory(&frame.jpeg_bytes)?.to_rgb8();
+    let img = image::imageops::resize(&img, tw, th, image::imageops::FilterType::CatmullRom);
+    let mut bytes = Vec::with_capacity(256 * 1024);
+    JpegEncoder::new_with_quality(Cursor::new(&mut bytes), 88).encode_image(&img)?;
+    Ok((BASE64.encode(&bytes), part, mon, (tw, th)))
+}
+
+/// At most three times as large, and at most 1920 on the longer side.
+fn closer_size(w: u32, h: u32) -> (u32, u32) {
+    let by = (1920.0 / w.max(h).max(1) as f32).min(3.0);
+    (((w as f32 * by).round() as u32).max(1), ((h as f32 * by).round() as u32).max(1))
+}
+
+/// Saves the whole screen the user works on as a picture. Blocking.
+pub fn save_screen(to: &std::path::Path) -> Result<()> {
+    let m = active_monitor_rect();
+    let frame = capture_view((m[2] - m[0]).max(2) as u32, (m[3] - m[1]).max(2) as u32, 95, false, false, Some(m))?;
+    Ok(std::fs::write(to, frame.jpeg_bytes)?)
 }
 
 const SIG_W: usize = 64;
@@ -1333,6 +1337,37 @@ mod tests {
         let two = select_clip_indices(&ages, 2, 450, 2600);
         assert_eq!(two, vec![3, 5]);
         assert!(select_clip_indices(&[], 3, 450, 2600).is_empty());
+    }
+
+    /// Of the real screen: `cargo test real_closer -- --ignored`
+    #[test]
+    #[ignore]
+    fn a_real_closer_look() {
+        init_dpi_awareness();
+        let m = active_monitor_rect();
+        for (px, py) in [(m[0], m[1]), (m[2] - 1, m[3] - 1), ((m[0] + m[2]) / 2, (m[1] + m[3]) / 2)] {
+            for share in [0.5, 0.375, 0.25] {
+                let t = Instant::now();
+                let (b64, part, mon, size) = capture_closer(px, py, share).unwrap();
+                let img = image::load_from_memory(&BASE64.decode(b64).unwrap()).unwrap();
+                println!("{part:?} -> {size:?} {}ms", t.elapsed().as_millis());
+                assert_eq!((img.width(), img.height()), size);
+                assert!(part[0] >= mon[0] && part[1] >= mon[1] && part[2] <= mon[2] && part[3] <= mon[3]);
+                assert!((part[0]..=part[2]).contains(&px) && (part[1]..=part[3]).contains(&py));
+            }
+        }
+        let to = std::env::temp_dir().join("skyrust_screen.jpg");
+        save_screen(&to).unwrap();
+        assert_eq!(image::image_dimensions(&to).unwrap(), ((m[2] - m[0]) as u32, (m[3] - m[1]) as u32));
+        std::fs::remove_file(to).unwrap();
+    }
+
+    #[test]
+    fn a_closer_look_keeps_its_shape() {
+        assert_eq!(closer_size(1280, 720), (1920, 1080));
+        assert_eq!(closer_size(200, 150), (600, 450));
+        assert_eq!(closer_size(1080, 1920), (1080, 1920));
+        assert_eq!(closer_size(2560, 720), (1920, 540));
     }
 
     #[test]

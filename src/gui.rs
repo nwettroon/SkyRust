@@ -265,6 +265,7 @@ pub(crate) struct Status {
     ready: Option<String>,
     news: Option<crate::update::News>,
     live_alone: bool,
+    live_helper: bool,
     free_model: bool,
     translate: bool,
     direct_voice: bool,
@@ -361,6 +362,7 @@ impl From<crate::agent::StatusSnapshot> for Status {
             ready: s.ready,
             news: s.news,
             live_alone: s.live_alone,
+            live_helper: s.live_helper,
             free_model: s.free_model,
             translate: s.translate,
             direct_voice: s.direct_voice,
@@ -1206,6 +1208,13 @@ impl App {
                 t("ياخذ ذاكرة أقل بكثير، لكنه يفهم الأوامر أقل. تغييره يعيد تشغيل البث.", "Takes far less memory, but understands commands less well. Restarts live mode."),
                 toggle(s.live_alone, Msg::Post("/api/llama/alone", json!({}))),
             ));
+            if (s.live_alone || s.direct_voice) && s.available_models.iter().any(|m| m.to_lowercase().contains("lfm3-vl")) {
+                mine = mine.push(option(
+                    t("LFM3-VL يساعده في الضغط", "LFM3-VL helps it to click"),
+                    t("موديل ثاني يحدد مكان الضغط على الشاشة، وياخذ 1.5 جيجا من الكرت. طفه عشان يشتغل LFM3-Omni لحاله، لكن ضغطه يصير أقل دقة.", "A second model that finds the place to click; it takes 1.5 GB of the graphics card. Switch it off to run LFM3-Omni entirely alone, but its clicks are less exact."),
+                    toggle(s.live_helper, Msg::Post("/api/llama/helper", json!({}))),
+                ));
+            }
         }
         for m in &s.llama_models {
             let on = s.llama_mode && m.id == s.llama_model;

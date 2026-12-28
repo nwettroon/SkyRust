@@ -919,7 +919,11 @@ pub fn close_request(goal: &str) -> Option<CloseRequest> {
         .map(|w| w.norm.clone())
         .filter(|w| ![CLOSE, FILE, WINDOW, FILLER, MANY].iter().any(|l| l.contains(&w.as_str())) && !(all && ALL.contains(&w.as_str())))
         .collect();
-    if names.len() > 4 {
+    let machine = |w: &String| matches!(w.as_str(), "computer" | "pc" | "laptop" | "device" | "machine" | "الجهاز" | "جهازي" | "الكمبيوتر" | "كمبيوتري" | "اللابتوب");
+    // "Shut down the computer in one hour", but the device manager is a program
+    let whole = names.first().is_some_and(machine)
+        && names.get(1).is_none_or(|w| crate::plan::number(w).is_some() || matches!(w.as_str(), "after" | "at" | "within" | "tonight" | "بعد" | "الساعه"));
+    if names.len() > 4 || whole && !has(WINDOW) {
         return None;
     }
     let explorer = has(&["folder", "explorer", "المجلد", "مجلد", "الفولدر", "فولدر", "folders", "المجلدات", "مجلدات", "الفولدرات"]);
@@ -2340,6 +2344,9 @@ mod tests {
         }
         assert!(!close_request("close it").unwrap().many);
         assert_eq!(close_request("close the popup"), None);
+        for g in ["shut down the computer", "shut down the pc in one hour", "اقفل الجهاز بعد ساعة"] {
+            assert_eq!(close_request(g), None, "{g}");
+        }
     }
 
     #[test]

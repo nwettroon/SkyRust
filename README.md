@@ -30,6 +30,7 @@
 | "sort my desktop icons" | By type, name, date or size. "Put them back" undoes it, for windows too |
 | "which one do you mean?" | Marks on the screen what it was talking about |
 | "skip 35 seconds" | Moves the video by exactly that much |
+| "remind me in ten minutes", "zip the folder Photos" | Timers, folders, files, screenshots, free space, shutting down. Asks before anything that cannot simply be undone |
 | "show me the desktop" | Minimise, maximise, close windows |
 | "tell me a joke" | Talks with you |
 
@@ -81,7 +82,18 @@ Small local models make mistakes. We asked both for 171 commands in English and 
 |---|---|---|
 | Understood | 164 of 171 | 154 of 171 |
 
-This is our own list, written while building SkyRust, and it measures understanding, not every click on every program. So keep an eye on it, and do not use it for anything that cannot be undone. The question before paying, deleting and sending is a help, not a guarantee: it goes by the words on the button.
+Four models of about 4B get a way of working of their own, close to how they were trained. It only runs while that model is the chosen one:
+
+| Q4 versions | Clicked right, of 100 | Whole tasks, of 14 | New tasks, of 8 | Time for a task |
+|---|---|---|---|---|
+| **Qwen3-VL 4B Instruct** | 74 | 14 | 7 | 7 s |
+| **Holo 3.1 4B** | 75 | 14 | 7 | 12 s |
+| **Qwen 3.5 4B** | 74 | 13 | 7 | 7 s |
+| **GUI-Owl 1.5 4B** | 71 | 11 | 7 | 7 s |
+
+The clicks and tasks were on made-up pages, on one RTX 3070. The tasks ran in a test program next to SkyRust, and part of the form was adjusted on the 14 tasks, not on the 8 new ones.
+
+These are our own lists, written while building SkyRust, and they do not cover every click in every program. So keep an eye on it, and do not use it for anything that cannot be undone. The question before paying, deleting and sending is a help, not a guarantee: it goes by the words on the button.
 
 ## How it works
 
@@ -108,6 +120,8 @@ Known commands never wait for the model. For the rest, the names of buttons come
 | `src/uia.rs`, `src/target.rs` | Finds things on the screen |
 | `src/danger.rs` | Asks before paying, deleting and sending |
 | `src/ways.rs`, `src/agent/replay.rs` | Remembers ways that worked |
+| `src/own.rs`, `src/holo.rs` | What each 4B model is asked in its own way |
+| `src/chores.rs` | Files, timers and shutting down |
 | `src/tile.rs`, `src/desk.rs` | Arranges windows and desktop icons |
 | `src/gui.rs`, `src/intro.rs` | The window and the introduction |
 | `src/voice.rs`, `src/nemotron.rs`, `src/supertonic.rs` | Hearing and speaking |

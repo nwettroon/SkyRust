@@ -65,6 +65,7 @@ const DO: &[&str] = &[
     "forward", "refresh", "pause", "play", "next_video", "skip_forward", "skip_back", "fullscreen", "video_louder", "video_quieter",
     "video_mute", "video_unmute", "pc_louder", "pc_quieter", "pc_mute", "pc_unmute", "brighter", "darker", "bluetooth_on", "bluetooth_off",
     "settings", "open_app", "close_window", "minimize", "maximize", "click", "type", "press", "scroll_down", "scroll_up", "wait", "play_game", "find_file", "point_out", "arrange_icons", "move_icon", "restore_icons", "arrange_windows",
+    "new_folder", "rename_file", "zip_file", "delete_file", "empty_bin", "set_wallpaper", "screenshot", "disk_space", "timer", "timer_off", "shut_down", "task",
 ];
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -103,6 +104,10 @@ pub enum Run {
     Desk(Option<crate::desk::Order>),
     Wait(Duration),
     Game,
+    /// Files, reminders and switching off. `None`: something is missing in it.
+    Chore(String, Option<crate::chores::Chore>),
+    /// Anything no other step does: looked for and clicked step by step.
+    Task(String),
 }
 
 pub fn schema() -> Value {
@@ -299,6 +304,20 @@ pub fn run(a: &Act) -> Option<Run> {
             "update" => "ms-settings:windowsupdate",
             "wifi" | "network" => "ms-settings:network",
             "bluetooth" => "ms-settings:bluetooth",
+            "night light" | "nightlight" => "ms-settings:nightlight",
+            "background" | "wallpaper" => "ms-settings:personalization-background",
+            "colors" | "dark mode" | "theme" => "ms-settings:colors",
+            "storage" => "ms-settings:storagesense",
+            "battery" | "power" => "ms-settings:powersleep",
+            "printers" | "printer" => "ms-settings:printers",
+            "mouse" => "ms-settings:mousetouchpad",
+            "keyboard" | "typing" => "ms-settings:typing",
+            "language" => "ms-settings:regionlanguage",
+            "date" | "time" => "ms-settings:dateandtime",
+            "startup" => "ms-settings:startupapps",
+            "notifications" => "ms-settings:notifications",
+            "default apps" => "ms-settings:defaultapps",
+            "accessibility" => "ms-settings:easeofaccess",
             _ => "ms-settings:",
         })),
         "open_app" if !text.is_empty() => Run::App(text.to_string()),
@@ -324,6 +343,11 @@ pub fn run(a: &Act) -> Option<Run> {
         "scroll_up" => Run::Words("scroll up".into()),
         "wait" => Run::Wait(Duration::from_secs(number(text)?.clamp(1, 3600) as u64)),
         "play_game" => Run::Game,
+        // "Delete it" is about what is marked
+        "delete_file" if ["", "it", "this", "that", "this file", "the file"].contains(&text.to_lowercase().as_str()) => Run::Do(vec![key("delete")]),
+        what if crate::chores::STEPS.contains(&what) => Run::Chore(what.to_string(), crate::chores::from_step(what, text)),
+        "task" if crate::chores::cuts_network(text) => Run::System(Request::WifiOff),
+        "task" if !text.is_empty() => Run::Task(text.to_string()),
         _ => return None,
     })
 }

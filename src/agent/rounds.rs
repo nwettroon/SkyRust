@@ -83,7 +83,7 @@ pub(super) async fn run_agent_loop(
 /// Finds things on the screen for a live model that acts alone: 14 of 16 test clicks in 0.45 s, the live
 /// one 10. It understands spoken commands badly, so it is asked for nothing but clicks.
 pub(super) async fn live_eyes(state: &Arc<AppState>) -> Option<String> {
-    if !state.live_acts() {
+    if !state.live_acts() || !state.live_helper.load(Ordering::Relaxed) {
         return None;
     }
     let g = state.inner.read().await;
@@ -114,6 +114,7 @@ pub(super) fn sees_images(model: &str) -> bool {
     ["vl", "omni", "gui", "ui-tars", "vision", "llava", "gemma3", "gemma4", "minicpm-v"]
         .iter()
         .any(|k| m.contains(k))
+        || crate::own::of(model).is_some()
 }
 
 /// How long a reply stays on screen: a long one takes longer to read and to be spoken.

@@ -53,6 +53,48 @@ pub fn settle(said: &str, acts: &mut Vec<Act>) {
     let sound = has(&["sound", "volume", "loud", "quiet", "hear", "mute", "صوت", "الصوت", "صوته", "اسمع"]);
     let video = has(&["video", "clip", "song", "music", "youtube", "player", "الفيديو", "فيديو", "المقطع", "مقطع", "الاغنيه", "اغنيه", "اليوتيوب", "يوتيوب"]);
 
+    // "Restart the pc in twenty minutes" became a reminder to do so
+    let ends = has(&["restart", "reboot", "shutdown"]) || says(&["shut down", "switch off", "turn off", "power off"]) || has(&["طف", "طفي", "اطفي"]);
+    const MACHINE: &[&str] = &["computer", "pc", "laptop", "device", "machine", "الجهاز", "جهازي", "الكمبيوتر", "اللابتوب"];
+    let machine = has(MACHINE);
+    // "Turn off the device" muted it. It is asked about before anything happens
+    const ENDS: &[&str] = &["restart", "reboot", "shutdown", "shut", "down", "switch", "turn", "power", "off", "طف", "طفي", "اطفي", "the", "my", "this", "please", "now", "can", "you", "الحين", "لو", "سمحت"];
+    if ends && machine && !negated && acts.len() == 1 && acts[0].what != "shut_down" && t.iter().all(|w| ENDS.contains(&w.as_str()) || MACHINE.contains(&w.as_str())) {
+        *acts = vec![act("shut_down", if has(&["restart", "reboot"]) { "restart" } else { "off" })];
+        return;
+    }
+    if ends && machine && !has(&["remind", "reminder", "tell", "ذكرني", "نبهني"]) {
+        for a in acts.iter_mut().filter(|a| a.what == "timer") {
+            let time = a.text.split('|').next().unwrap_or_default().trim().to_string();
+            *a = act("shut_down", &format!("{} {time}", if has(&["restart", "reboot"]) { "restart" } else { "off" }));
+        }
+    }
+    // "Get the task manager": a program is opened at once, without looking for it
+    if let [a] = acts.as_mut_slice() {
+        let low = a.text.to_lowercase();
+        let name = low.strip_prefix("open ").or_else(|| low.strip_prefix("launch ")).map(|n| n.trim_start_matches("the ").to_string());
+        let plain = |n: &String| n.split_whitespace().count() <= 2 && !n.split_whitespace().any(|w| ["this", "that", "menu", "settings", "file", "folder", "first", "last", "new", "tab"].contains(&w));
+        if let (true, Some(n)) = (a.what == "task", name.filter(plain)) {
+            *a = act("open_app", &n);
+        }
+        if a.what == "search_youtube" && a.text.to_lowercase().starts_with("another ") && has(&["another", "other", "different"]) && a.text.split_whitespace().count() <= 2 {
+            *a = act("next_video", "");
+        }
+    }
+    // Opening the page of the settings is not yet the change that was asked for
+    if acts.iter().any(|a| a.what == "task") {
+        acts.retain(|a| a.what != "settings");
+    }
+    let changes = ["change", "set", "turn", "make", "switch", "enable", "disable", "activate", "غير", "شغل", "فعل", "طفي", "طف", "خل", "خلي", "حط", "وقف", "عطل"].contains(&t.iter().map(|w| w.as_str()).find(|w| !["please", "can", "could", "you", "ممكن", "لو", "سمحت"].contains(w)).unwrap_or(""));
+    let page = has(&["open", "show", "settings", "setting", "افتح", "وريني", "الاعدادات", "اعدادات"]);
+    // "Make the text on this page bigger" turned the sound up
+    let letters = has(&["text", "font", "letters", "writing", "الخط", "الكتابه", "النص"]) && !sound;
+    if let [a] = acts.as_mut_slice() {
+        if a.what == "settings" && changes && !page && a.text != "update" || letters && a.what.starts_with("pc_") {
+            *a = act("task", said.trim());
+        }
+    }
+
     // Asked why, there is only something to say. "Why did you stop" went on playing, "why did you scroll" scrolled
     let first = t.iter().find(|w| !["okay", "ok", "uh", "um", "and", "but", "طيب", "و"].contains(&w.as_str())).map_or("", |w| w.as_str());
     let why = ["why", "ليش", "ليه"].contains(&first) && !has(&["don't", "dont"]);
@@ -321,6 +363,20 @@ mod tests {
         assert_eq!(after("close all the windows", &[("close_window", "")]), "close_window:");
         assert_eq!((after("وش لون الزر", &[("talk", "")]), after("what does this error say", &[("talk", "")])), ("screen:".into(), "screen:".into()));
         assert_eq!(after("what is a button", &[("talk", "")]), "talk:");
+    }
+
+    #[test]
+    fn a_change_is_more_than_a_page_of_settings() {
+        assert_eq!(after("change the time zone to Dubai", &[("settings", "date")]), ["task"]);
+        assert_eq!(after("شغل الوضع الليلي", &[("settings", "night light")]), ["task"]);
+        assert_eq!(after("make the text bigger everywhere", &[("settings", "display"), ("task", "x")]), ["task"]);
+        assert_eq!(after("open the sound settings", &[("settings", "sound")]), ["settings"]);
+        assert_eq!((after("get me the paint", &[("task", "open the Paint")]), after("open the file menu", &[("task", "open the file menu")])), (vec!["open_app".to_string()], vec!["task".to_string()]));
+        assert_eq!(after("I am tired of this one, play another", &[("search_youtube", "another video")]), ["next_video"]);
+        assert_eq!(after("make the text on this page bigger", &[("pc_louder", "")]), ["task"]);
+        assert_eq!(after("restart the pc in twenty minutes", &[("timer", "20 minutes | restart")]), ["shut_down"]);
+        assert_eq!((after("Turn off the device", &[("pc_mute", "")]), after("turn off the sound of the device", &[("pc_mute", "")])), (vec!["shut_down".to_string()], vec!["pc_mute".to_string()]));
+        assert_eq!(after("remind me to restart the pc in an hour", &[("timer", "1 hour | restart the pc")]), ["timer"]);
     }
 
     #[test]

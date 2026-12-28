@@ -29,6 +29,8 @@ pub struct Prefs {
     pub kv_cache_tokens: Option<u32>,
     pub use_memory: Option<bool>,
     pub live_alone: Option<bool>,
+    /// LFM3-VL finds the place of a click for the live model.
+    pub live_helper: Option<bool>,
     pub free_model: Option<bool>,
     pub direct_voice: Option<bool>,
     pub translate: Option<bool>,

@@ -152,6 +152,9 @@ pub(super) async fn run_words(state: &Arc<AppState>, my_gen: u64, goal: &str, to
             return Some(run_paint(state, my_gen, lang, jobs).await);
         }
     }
+    if let Some((what, chore)) = chores_in_words(goal) {
+        return Some(Box::pin(run_chore(state, my_gen, goal, what, Some(chore))).await);
+    }
     if let Some(ok) = run_quality(state, lang, goal).await {
         return Some(ok);
     }

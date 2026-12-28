@@ -127,7 +127,7 @@ pub(super) async fn understand(state: &Arc<AppState>, my_gen: u64, goal: &str) -
     let started = Instant::now();
     // The live model made a Google search of "click the search box". What to click is said already
     if let Some(text) = crate::intent::click_what(goal) {
-        if live_eyes(state).await.is_some() {
+        if live_eyes(state).await.is_some() || state.live_acts() && !state.live_helper.load(Ordering::Relaxed) {
             state.push_log("info", format!("🧠 ضغطة وحدة: {text}")).await;
             if let Some(l) = state.last_said.lock().unwrap().as_mut() {
                 l.2 = format!("click {text}");

@@ -97,6 +97,7 @@ pub fn build_router(ctx: WebCtx) -> Router {
         .route("/api/memory/clear", post(api_memory_clear))
         .route("/api/memory/toggle", post(api_memory_toggle))
         .route("/api/llama/alone", post(api_llama_alone))
+        .route("/api/llama/helper", post(api_llama_helper))
         .route("/api/free", post(api_free))
         .route("/api/translate", post(api_translate))
         .route("/api/auto", post(api_auto))
@@ -787,6 +788,12 @@ async fn api_llama_alone(State(ctx): State<WebCtx>) -> Json<serde_json::Value> {
         Ok(()) => Json(serde_json::json!({ "ok": true, "live_alone": on })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
     }
+}
+
+async fn api_llama_helper(State(ctx): State<WebCtx>) -> Json<serde_json::Value> {
+    let on = !ctx.state.live_helper.load(Ordering::Relaxed);
+    ctx.state.set_live_helper(on).await;
+    Json(serde_json::json!({ "ok": true, "live_helper": on }))
 }
 
 /// As if somebody began to speak, for trying it out without a microphone. Debug builds only.

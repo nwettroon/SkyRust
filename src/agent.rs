@@ -1,4 +1,6 @@
+mod aiming;
 mod carrying;
+mod chores;
 mod closing;
 mod direct;
 mod drawing;
@@ -23,7 +25,9 @@ mod things;
 mod understanding;
 mod world;
 
+use aiming::*;
 use carrying::*;
+use chores::*;
 use closing::*;
 pub use direct::*;
 pub use drawing::*;
@@ -196,6 +200,7 @@ pub struct StatusSnapshot {
     /// What the version that was just installed brings.
     pub news: Option<crate::update::News>,
     pub live_alone: bool,
+    pub live_helper: bool,
     pub free_model: bool,
     pub translate: bool,
     pub direct_voice: bool,
@@ -322,6 +327,7 @@ pub struct AppState {
     pub use_memory: AtomicBool,
     /// The user wants the live model by itself, without a second model on the card.
     pub live_alone: AtomicBool,
+    pub live_helper: AtomicBool,
     /// Spoken commands go to the live model as sound, without being written down first.
     pub direct_voice: AtomicBool,
     /// Arabic is turned into English before the model gets it.

@@ -25,6 +25,14 @@ pub(super) async fn carry_out_all(state: &Arc<AppState>, my_gen: u64, game: bool
     use crate::brain::{self, Run};
     let list: Vec<String> = acts.iter().map(|a| format!("{} {}", a.what, a.text).trim().to_string()).collect();
     let runs: Vec<Run> = acts.iter().map(brain::run).collect::<Option<_>>()?;
+    let tasks = runs.iter().any(|r| matches!(r, Run::Task(_)));
+    if tasks && crate::chores::cuts_network(goal) {
+        return Some(run_system(state, state.language().await, crate::system::Request::WifiOff).await);
+    }
+    // The whole sentence tells the model more than the shortened one
+    if !game && matches!(runs.as_slice(), [Run::Task(_)]) {
+        return None;
+    }
     if !game && locked_game().is_some() && acts.iter().any(|a| ["open_app", "open_site", "look_up", "new_tab", "switch_tab", "reopen_tab"].contains(&a.what.as_str()) || a.what.starts_with("search_")) {
         say_locked(state).await;
         return Some(false);
@@ -59,7 +67,7 @@ pub(super) async fn carry_out_all(state: &Arc<AppState>, my_gen: u64, game: bool
     };
     let linked = !game && acts[0].what.starts_with("search_") && EARLIER.lock().unwrap().as_ref().is_some_and(|e| e.0.elapsed() < Duration::from_secs(180) && searched(e));
     let opens = matches!(acts[0].what.as_str(), "open_app" | "open_site");
-    if !only_answers && (game || crate::intent::unknown_word(goal) && !linked && !opens) {
+    if !only_answers && (game || crate::intent::unknown_word(goal) && !linked && !opens && !matches!(runs.as_slice(), [Run::Chore(_, Some(_))])) {
         return None;
     }
     let eyes = state.eyes.load(Ordering::Relaxed);
@@ -389,7 +397,7 @@ pub(super) async fn carry_out_all(state: &Arc<AppState>, my_gen: u64, game: bool
             return Some(true);
         }
         // A window that could not be closed has nothing to do with the folder to be opened after it
-        let alone = |w: &str| w.starts_with("pc_") || w.starts_with("bluetooth") || ["close_window", "close_empty_tabs", "brighter", "darker", "minimize", "maximize"].contains(&w);
+        let alone = |w: &str| w.starts_with("pc_") || w.starts_with("bluetooth") || ["close_window", "close_empty_tabs", "brighter", "darker", "minimize", "maximize"].contains(&w) || crate::chores::STEPS.contains(&w);
         if (!ok || state.step_failed.load(Ordering::Relaxed)) && n > 1 && alone(&acts[i].what) {
             state.step_failed.store(false, Ordering::Relaxed);
             state.push_log("warn", format!("⚠️ «{what}» ما ضبطت، أكمل الباقي.")).await;
@@ -402,7 +410,7 @@ pub(super) async fn carry_out_all(state: &Arc<AppState>, my_gen: u64, game: bool
         }
         finished.push(what.clone());
         if i + 1 < n {
-            let quick = ["skip_", "scroll_", "video_", "pc_", "press", "type", "pause", "play", "fullscreen", "brighter", "darker", "bluetooth", "minimize", "maximize", "next_tab", "prev_tab"];
+            let quick = ["skip_", "scroll_", "video_", "pc_", "press", "type", "pause", "play", "fullscreen", "brighter", "darker", "bluetooth", "minimize", "maximize", "next_tab", "prev_tab", "timer", "disk_space", "screenshot"];
             // Clicks need the page to stand still again
             let quick = quick.iter().any(|q| acts[i].what.starts_with(q)) && acts[i].what != "play_game" && acts[i + 1].what != "click";
             settle(state, my_gen, if quick { Duration::from_millis(150) } else { Duration::from_secs(5) }).await;

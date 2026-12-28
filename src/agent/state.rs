@@ -108,6 +108,7 @@ impl AppState {
             last_tab: std::sync::Mutex::new(None),
             pending_uninstall: std::sync::Mutex::new(None),
             use_memory: AtomicBool::new(crate::prefs::Prefs::load().use_memory.unwrap_or(true)),
+            live_helper: AtomicBool::new(crate::prefs::Prefs::load().live_helper.unwrap_or(true)),
             live_alone: AtomicBool::new({
                 let p = crate::prefs::Prefs::load();
                 crate::ollama::FREE.store(p.free_model.unwrap_or(false), Ordering::Relaxed);
@@ -420,6 +421,9 @@ impl AppState {
         self.pending_pick.lock().unwrap().take();
         self.pending_uninstall.lock().unwrap().take();
         MEANT.lock().unwrap().take();
+        if cancel_power() {
+            self.push_log("warn", "⏰ وقفت كل شي، ومعه الإطفاء المجدول. إذا تبيه قله من جديد.").await;
+        }
         crate::danger::forget();
         LATER.lock().unwrap().clear();
         CURRENT.lock().unwrap().take();
@@ -698,15 +702,21 @@ impl AppState {
         self.invalidate_status_cache();
         let on = crate::prefs::Prefs::load().supertonic.unwrap_or(false) && crate::supertonic::installed();
         crate::supertonic::choose(on);
+        let itself = self.llama_mode_flag.load(Ordering::Relaxed) && active_llama_tts_supported(&self.inner.read().await.llama_model);
+        if itself {
+            // Should it fail to speak, they are started for that one reply
+            let _ = tokio::task::spawn_blocking(|| (crate::supertonic::stop(), crate::voice::stop_piper())).await;
+            return;
+        }
         if !on {
             let _ = tokio::task::spawn_blocking(crate::supertonic::stop).await;
             // Piper speaks Arabic then; it is loaded before the first reply
             let arabic = self.replies.load(Ordering::Relaxed) != Language::choice("en");
-            if arabic && self.tts_flag.load(Ordering::Relaxed) && !self.llama_mode_flag.load(Ordering::Relaxed) && check_piper_ready(&self.config.piper_bin, &self.config.piper_model) {
+            if arabic && self.tts_flag.load(Ordering::Relaxed) && check_piper_ready(&self.config.piper_bin, &self.config.piper_model) {
                 let (bin, model) = (self.config.piper_bin.clone(), self.config.piper_model.clone());
                 let _ = tokio::task::spawn_blocking(move || crate::voice::start_piper(&bin, &model)).await;
             }
-        } else if self.tts_flag.load(Ordering::Relaxed) && !self.llama_mode_flag.load(Ordering::Relaxed) {
+        } else if self.tts_flag.load(Ordering::Relaxed) {
             match tokio::task::spawn_blocking(crate::supertonic::start).await.unwrap_or_else(|e| Err(e.into())) {
                 Ok(()) => {
                     let _ = tokio::task::spawn_blocking(crate::voice::stop_piper).await;
@@ -720,6 +730,12 @@ impl AppState {
     /// Nemotron runs only while it is chosen and English is spoken: it takes 700 MB of memory.
     pub async fn follow_ears(&self) {
         self.invalidate_status_cache();
+        // A live model that hears the user directly needs neither of them
+        let live = self.llama_mode_flag.load(Ordering::Relaxed) && self.direct_voice.load(Ordering::Relaxed);
+        if live && crate::llama_rt::hears(&self.inner.read().await.llama_model) {
+            let _ = tokio::task::spawn_blocking(|| (crate::nemotron::stop(), crate::cohere::stop())).await;
+            return;
+        }
         if self.cohere.load(Ordering::Relaxed) {
             let _ = tokio::task::spawn_blocking(crate::nemotron::stop).await;
             match tokio::task::spawn_blocking(crate::cohere::start).await.unwrap_or_else(|e| Err(e.into())) {
@@ -790,6 +806,26 @@ impl AppState {
             self.set_llama_model(model).await?;
         }
         Ok(())
+    }
+
+    /// Without its helper the live model also finds the places on the screen itself.
+    pub async fn set_live_helper(self: &Arc<Self>, on: bool) {
+        let before = live_eyes(self).await;
+        self.live_helper.store(on, Ordering::Relaxed);
+        crate::prefs::update(|p| p.live_helper = Some(on));
+        self.push_log("info", if on { "👁️ LFM3-VL يحدد أماكن الضغط لموديل البث." } else { "⚡ LFM3-Omni لحاله، وLFM3-VL ما يشتغل معه." }).await;
+        if on {
+            wake_live_eyes(self);
+        } else if let Some(eyes) = before {
+            let _ = self.ollama.unload_model(&eyes).await;
+        }
+        self.refresh_health().await;
+    }
+
+    /// The voice and the ears that the live model replaces are put away, and come back when it stops.
+    fn follow_live(self: &Arc<Self>) {
+        let st = self.clone();
+        tokio::spawn(async move { tokio::join!(st.follow_ears(), st.follow_voice()) });
     }
 
     /// The live model does the looking and clicking itself.
@@ -1122,9 +1158,12 @@ impl AppState {
             if !ready {
                 *self.llama_mgr.lock().unwrap() = None;
                 self.llama_mode_flag.store(false, Ordering::Relaxed);
+                self.follow_live();
                 self.refresh_health().await;
                 return Err(anyhow::anyhow!("تعذر تشغيل {new_label} خلال 45 ثانية."));
             }
+            wake_live_eyes(self);
+            self.follow_live();
             self.refresh_health().await;
             self.push_log("info", format!("✅ أصبح موديل البث المباشر جاهزاً: {new_label}"))
                 .await;
@@ -1350,6 +1389,11 @@ impl AppState {
                 return Err(anyhow::anyhow!("تعذر جاهزية llama-server خلال 45 ثانية."));
             }
             self.llama_mode_flag.store(true, Ordering::Relaxed);
+            // While it was starting, a command or a look at the screen may have brought the usual model back
+            if self.live_acts() {
+                let _ = self.ollama.unload_all_except(None).await;
+            }
+            self.follow_live();
             self.refresh_health().await;
             let label = resolve_llama_model(&llama_model).map(|m| m.option.label).unwrap_or(llama_model);
             self.push_log("info", format!("⚡ تم تفعيل البث المباشر: {label}")).await;
@@ -1377,8 +1421,13 @@ impl AppState {
             );
             Ok(())
         } else {
+            let eyes = live_eyes(self).await;
             self.llama_mode_flag.store(false, Ordering::Relaxed);
             *self.llama_mgr.lock().unwrap() = None;
+            if let Some(eyes) = eyes {
+                let _ = self.ollama.unload_model(&eyes).await;
+            }
+            self.follow_live();
             self.refresh_health().await;
             self.push_log("info", "تم إيقاف محرك البث المباشر والعودة إلى Ollama.")
                 .await;
@@ -1430,6 +1479,7 @@ impl AppState {
             ready: crate::update::ready(),
             news: crate::update::news(),
             live_alone: self.live_alone.load(Ordering::Relaxed),
+            live_helper: self.live_helper.load(Ordering::Relaxed),
             free_model: crate::ollama::is_free(),
             translate: self.translate.load(Ordering::Relaxed),
             direct_voice: self.direct_voice.load(Ordering::Relaxed),
@@ -1526,10 +1576,20 @@ impl AppState {
                 if !answered && REST.swap(false, Ordering::SeqCst) {
                     chained = WAITING.lock().unwrap().take();
                 }
-                if let Some((_, name)) = command.split_once(' ') {
+                if let Some((_, name)) = command.split_once(' ').filter(|_| !is_agreed(&command)) {
                     crate::sound::used(name);
                 }
                 clean_goal = command;
+            }
+            (Some((_, command)), Some(false)) if is_agreed(&command) && current.is_none() => {
+                let lang = self.language().await;
+                let text = if lang == Language::Ar { "تمام، ما سويت شي." } else { "Okay, I did nothing." };
+                WAITING.lock().unwrap().take();
+                REST.store(false, Ordering::SeqCst);
+                self.push_log("ai", format!("🤖 {text}")).await;
+                self.inner.write().await.last_reply = text.to_string();
+                self.present_reply(text, lang).await;
+                return;
             }
             (Some(_), Some(false)) => {
                 let lang = self.language().await;
@@ -1657,6 +1717,18 @@ impl AppState {
                         settle(&state, my_gen, Duration::from_secs(5)).await;
                         carry_out(&state, my_gen, false, &whole, (0, String::new()), acts).await;
                     }
+                }
+                if state.task_gen.load(Ordering::SeqCst) == my_gen {
+                    state.running_flag.store(false, Ordering::SeqCst);
+                }
+            });
+            return;
+        }
+        // A yes to a question of `ask_sure`, with more steps after it
+        if let Some((_, whole, acts)) = chained.take_if(|_| is_agreed(&clean_goal)) {
+            tokio::spawn(async move {
+                if run_agreed(&state, my_gen, &clean_goal).await == Some(true) && !is_cancelled(&state, my_gen) {
+                    carry_out(&state, my_gen, false, &whole, (0, String::new()), acts).await;
                 }
                 if state.task_gen.load(Ordering::SeqCst) == my_gen {
                     state.running_flag.store(false, Ordering::SeqCst);

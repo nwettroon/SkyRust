@@ -39,8 +39,11 @@ fn tested(model: &str) -> Option<Fit> {
     let fit = |clicks, names| Some(Fit { clicks, names });
     if has(&["gui-owl-1.5-8b"]) {
         fit(Keeps::No, Keeps::Apart)
-    } else if has(&["gui-owl-1.5-4b", "holo-3.1-4b"]) || m.starts_with("qwen3-vl:2b") || m.starts_with("qwen3-vl:4b") {
+    } else if has(&["gui-owl-1.5-4b"]) || crate::holo::is(&m) || m.starts_with("qwen3-vl:2b") || m.starts_with("qwen3-vl:4b") {
         fit(Keeps::Apart, Keeps::Apart)
+    } else if crate::own::of(&m) == Some(crate::own::Own::Qwen35) {
+        // Ollama works through the picture again every time, 440 ms, in whatever message it came
+        fit(Keeps::No, Keeps::No)
     } else if has(&["ui-tars-1.5-7b", "smolvlm2-agentic-gui"]) {
         fit(Keeps::Same, Keeps::No)
     } else {
@@ -108,7 +111,9 @@ mod tests {
         assert_eq!(clicks("hf.co/mradermacher/GUI-Owl-1.5-8B-Instruct-GGUF:Q4_K_M"), Keeps::No);
         assert_eq!(names("hf.co/mradermacher/GUI-Owl-1.5-8B-Instruct-GGUF:Q4_K_M"), Keeps::Apart);
         assert_eq!(clicks("hf.co/mradermacher/UI-TARS-1.5-7B-GGUF:Q4_K_M"), Keeps::Same);
+        assert_eq!(known("qwen3.5:4b-q4_K_M"), Some(Fit { clicks: Keeps::No, names: Keeps::No }));
         assert_eq!(known("some-new-vl:8b"), None);
+        assert_eq!(known("qwen3.5:9b-q4_K_M"), None);
     }
 
     #[test]

@@ -445,6 +445,11 @@ pub(super) async fn ask_next(state: &Arc<AppState>, my_gen: u64) {
             *MEANT.lock().unwrap() = Some((Instant::now(), command));
             answer(state, lang, format!("{ar}ما لقيته عندك. أفتح موقع {host}؟ قل نعم أو لا."), format!("{en}I did not find it here. Shall I open the site {host}? Say yes or no.")).await;
         }
+        Trouble::Meant(command) if is_agreed(&command) => {
+            *MEANT.lock().unwrap() = Some((Instant::now(), command.clone()));
+            let what = command.trim_end_matches(" (yes)");
+            answer(state, lang, format!("{ar}أسويها؟ «{what}». قل نعم أو لا."), format!("{en}shall I really do this: {what}? Say yes or no.")).await;
+        }
         Trouble::Meant(command) => {
             *MEANT.lock().unwrap() = Some((Instant::now(), command.clone()));
             answer(state, lang, format!("{ar}تقصد «{command}»؟ قل نعم أو لا."), format!("{en}do you mean \"{command}\"? Say yes or no.")).await;
@@ -735,6 +740,13 @@ pub(super) async fn run_jobs(state: &Arc<AppState>, my_gen: u64, said: &str, job
 }
 
 pub(super) async fn run_goal(state: &Arc<AppState>, my_gen: u64, mode: AgentMode, goal: &str, audio: Option<Vec<u8>>) -> bool {
+    if let Some(ok) = Box::pin(run_agreed(state, my_gen, goal)).await {
+        return ok;
+    }
+    // In the words of the user: translated, "cancel the shutdown" closed the window in front
+    if let Some((what, chore)) = chores_in_words(goal).filter(|_| audio.is_none() && mode != AgentMode::Ask) {
+        return Box::pin(run_chore(state, my_gen, goal, what, Some(chore))).await;
+    }
     // Before anything is translated: a message goes out in the words it was said in
     if audio.is_none() && mode == AgentMode::Desktop {
         if let Some(ok) = Box::pin(message_asked(state, my_gen, goal)).await {

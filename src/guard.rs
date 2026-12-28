@@ -155,6 +155,11 @@ impl RepeatGuard {
             .any(|r| r.last_step == self.last_exec_step && r.effect == Some(true))
     }
 
+    /// This place was clicked before in this task.
+    pub fn tried_click(&self, x: i32, y: i32) -> bool {
+        self.records.iter().any(|r| matches!(r.action, Action::Click { x: a, y: b } | Action::DoubleClick { x: a, y: b } if near(a, b, x, y)))
+    }
+
     pub fn has_typed(&self) -> bool {
         self.records
             .iter()
@@ -209,8 +214,18 @@ pub struct ExecReport {
     pub unfocused_typing: bool,
 }
 
+/// Puts a guessed place right before it is clicked. `None`: no need to look. `Some(None)`: looked and not found.
+pub type Aim = Box<dyn Fn(i32, i32) -> Option<Option<(i32, i32)>> + Send>;
+
+/// So many looks in a row without finding anything, and no more are taken until something changes.
+const VAIN_LOOKS: u32 = 2;
+
 pub struct GuardedExecutor {
     pub controller: InputController,
+    pub aim: Option<Aim>,
+    /// Guessed places and what they became: the same guess again is the same click.
+    aimed: Vec<((i32, i32), (i32, i32))>,
+    vain: u32,
     pub guard: RepeatGuard,
     search_query: Option<String>,
     deferral: Deferral,
@@ -295,6 +310,9 @@ impl GuardedExecutor {
     ) -> Self {
         Self {
             controller,
+            aim: None,
+            aimed: Vec::new(),
+            vain: 0,
             guard,
             search_query,
             deferral: Deferral::default(),
@@ -340,6 +358,44 @@ impl GuardedExecutor {
         fixed
     }
 
+    /// The place of a click as the closer look gives it. Files have their place from Windows.
+    fn take_aim(&mut self, act: Action) -> Action {
+        let Some(aim) = &self.aim else { return act };
+        let (Action::Click { x, y } | Action::DoubleClick { x, y } | Action::RightClick { x, y }) = act else { return act };
+        if self.files.iter().any(|f| same_action(&f.2, &act)) {
+            return act;
+        }
+        let known = self.aimed.iter().find(|a| near(a.0 .0, a.0 .1, x, y)).map(|a| a.1);
+        let (nx, ny) = match known {
+            Some(p) => p,
+            None if self.vain >= VAIN_LOOKS => return act,
+            None => match aim(x, y) {
+                None => return act,
+                Some(None) => {
+                    self.vain += 1;
+                    self.aimed.push(((x, y), (x, y)));
+                    return act;
+                }
+                Some(Some(p)) => {
+                    self.vain = 0;
+                    self.aimed.push(((x, y), p));
+                    p
+                }
+            },
+        };
+        match act {
+            Action::Click { .. } => Action::Click { x: nx, y: ny },
+            Action::DoubleClick { .. } => Action::DoubleClick { x: nx, y: ny },
+            _ => Action::RightClick { x: nx, y: ny },
+        }
+    }
+
+    /// The screen is another one now: what was aimed at there says nothing about this one.
+    pub fn forget_aims(&mut self) {
+        self.aimed.clear();
+        self.vain = 0;
+    }
+
     pub fn feed(&mut self, act: &Action, profile: MotionProfile, stop: &AtomicBool) {
         let swapped = self.other_move_keys.then(|| with_other_move_keys(act));
         let act = swapped.as_ref().unwrap_or(act);
@@ -357,7 +413,8 @@ impl GuardedExecutor {
                 return;
             }
         }
-        let act = &self.resolve_file(&fix_scroll(act, self.scroll_sign));
+        let act = self.resolve_file(&fix_scroll(act, self.scroll_sign));
+        let act = &self.take_aim(act);
         let run = self
             .deferral
             .feed(&self.guard, act, &mut self.report.dropped);
@@ -633,6 +690,33 @@ mod tests {
         let again = e.resolve_file(&click(630, 490));
         assert_eq!(again.summary(), "double_click(630,478)");
         assert!(e.guard.is_repeat(&again));
+    }
+
+    #[test]
+    fn a_guess_is_aimed_once_and_blocked_when_repeated() {
+        let mut e = GuardedExecutor::new(InputController::new(), RepeatGuard::new(true, false), None, None);
+        let looks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let n = looks.clone();
+        e.aim = Some(Box::new(move |x, y| {
+            (x > 100).then(|| {
+                n.fetch_add(1, Ordering::Relaxed);
+                (x < 900).then_some((x + 30, y))
+            })
+        }));
+        assert_eq!(e.take_aim(click(400, 400)).summary(), "click(430,400)");
+        assert_eq!(e.take_aim(click(403, 398)).summary(), "click(430,400)");
+        assert_eq!(looks.load(Ordering::Relaxed), 1);
+        assert_eq!(e.take_aim(click(50, 50)).summary(), "click(50,50)");
+        assert_eq!(e.take_aim(key("enter")).summary(), "key(enter)");
+        for x in [920, 940, 960, 980] {
+            e.take_aim(click(x, 100));
+        }
+        assert_eq!(looks.load(Ordering::Relaxed), 3);
+        e.guard.begin_step(1);
+        e.guard.record(&click(430, 400));
+        assert!(e.guard.tried_click(431, 399) && !e.guard.tried_click(400, 400));
+        e.files.push((600, 600, Action::DoubleClick { x: 610, y: 600 }, "V".into()));
+        assert_eq!(e.take_aim(Action::DoubleClick { x: 610, y: 600 }).summary(), "double_click(610,600)");
     }
 
     #[test]

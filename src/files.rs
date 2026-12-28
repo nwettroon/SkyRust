@@ -43,7 +43,7 @@ impl Place {
     }
 }
 
-fn known(id: &GUID) -> Option<PathBuf> {
+pub fn known(id: &GUID) -> Option<PathBuf> {
     unsafe {
         let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let text = p.to_string().ok();

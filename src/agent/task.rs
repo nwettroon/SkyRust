@@ -54,6 +54,7 @@ pub(super) async fn run_single_task(
         if desktop && !free { scroll_direction(goal) } else { None },
     );
     exec.open_files = desktop && !only_selects(goal);
+    let _cools = crate::ollama::CoolsDown;
     let mut nudged = false;
     // What was tried and whether it did anything
     let mut trace: Vec<String> = Vec::new();
@@ -208,6 +209,8 @@ pub(super) async fn run_single_task(
     let mut dead_since: Vec<(Instant, (i32, i32))> = Vec::new();
     let game_started = Instant::now();
     let mut last_spoken = String::new();
+    // A guessed place whose click did nothing, and how often another one is looked for near it
+    let (mut missed_at, mut looks_left): (Option<(i32, i32)>, u32) = (None, 2);
     const VOICE_PLACEHOLDER: &str = "Follow the user's spoken audio command.";
     let mut active_goal = goal.to_string();
 
@@ -597,6 +600,7 @@ pub(super) async fn run_single_task(
         };
         // Exact element positions from Windows, so the model does not have to estimate them
         let mut spots: Vec<crate::history::Spot> = Vec::new();
+        let mut places: Vec<[i32; 4]> = Vec::new();
         let mut som_legend: Option<String> = None;
         let mut bare = desktop;
         let elements = if desktop {
@@ -656,6 +660,7 @@ pub(super) async fn run_single_task(
                     windows.flat_map(|w| w.items).filter(|i| i.kind == ItemKind::File),
                 );
                 spots = crate::history::spots_in(&front.items, frame.monitor);
+                places = spots.iter().map(|s| s.rect).chain(front.unnamed.iter().map(|i| grid_rect(i.rect, frame.monitor))).collect();
                 describe_elements(&active_goal, &front, 40)
             })
         } else {
@@ -673,6 +678,8 @@ pub(super) async fn run_single_task(
         } else {
             Vec::new()
         };
+        places.extend(read.iter().map(|i| grid_rect(i.rect, frame.monitor)));
+        let places = known_places(places.into_iter());
         let elements = match (elements, crate::reader::describe(&read)) {
             (Some(e), Some(r)) => Some(format!("{e}\n{r}")),
             (e, r) => e.or(r),
@@ -703,6 +710,11 @@ pub(super) async fn run_single_task(
         let mut early_barge_break = false;
 
         let eyes = if desktop && !had_audio && model_errors == 0 && is_single_click(goal) { live_eyes(state).await } else { None };
+        // Where neither Windows nor its text recognition knows the place, it is looked at once more, enlarged
+        crate::ollama::clear_intent();
+        let guesses = desktop && !use_llama_rt && eyes.is_none() && !wants_repetition(goal) && !crate::input::mouse_is_captured();
+        exec.aim = (guesses && crate::ollama::detect_model_style(&model) == crate::ollama::ModelStyle::Json)
+            .then(|| aim(state, my_gen, model.clone(), active_goal.clone(), places.clone(), kv_cache_tokens));
         let res = 'ask: { if let Some(eyes) = &eyes {
             tokio::select! {
                 r = state.ollama.step(
@@ -1250,6 +1262,12 @@ pub(super) async fn run_single_task(
             exec.guard.set_effect(change > 0.0);
             trail.did(&ran, change > 0.0 || ran.iter().any(|a| matches!(a, Action::TypeText { .. })));
             no_effect_streak = if change > 0.0 { 0 } else { no_effect_streak + 1 };
+            if change > 0.0 {
+                (missed_at, looks_left) = (None, 2);
+                exec.forget_aims();
+            } else if let Some(p) = last_click.filter(|p| !is_known(&places, p.0, p.1)) {
+                missed_at = Some(p);
+            }
         }
 
         if let Some((cx, cy)) = last_click {
@@ -1442,7 +1460,49 @@ pub(super) async fn run_single_task(
                     .await;
                 break;
             }
-            if blocked_streak >= 2 || no_effect_streak >= 4 {
+            // A blocked repeat, or a guessed click that did nothing: another place is looked for, closer each time
+            let no_use = last_diff == Some(0.0) && last_click.is_some() || only_repeats && !exec.guard.last_step_had_effect();
+            if let (true, Some(miss)) = (no_use && looks_left > 0, missed_at) {
+                let share = if looks_left == 2 { CLOSER } else { CLOSEST };
+                looks_left -= 1;
+                let what = if !use_llama_rt && crate::own::of(&model).is_some() { wanted_thing(&active_goal, &model) } else if model_resp.thought.trim().is_empty() { active_goal.clone() } else { format!("{:.240} (the whole request: {active_goal:.200})", model_resp.thought.trim()) };
+                let seen = tokio::select! {
+                    s = tokio::time::timeout(Duration::from_secs(8), look_closer(state, &model, use_llama_rt, &what, miss, share, kv_cache_tokens)) => s.ok().flatten().flatten(),
+                    _ = wait_cancelled(state, my_gen) => break 'steps,
+                };
+                if let Some(there) = seen.filter(|p| !exec.guard.tried_click(p.0, p.1)) {
+                    state.push_log("info", format!("🔍 الضغطة ما سوت شي، قربت أكثر ولقيته في ({},{})", there.0, there.1)).await;
+                    let (returned, report, change) = press_instead(state, my_gen, exec, there, &frame.signature, (target_w, target_h)).await;
+                    exec = returned;
+                    if is_cancelled(state, my_gen) || crate::danger::is_held() {
+                        break;
+                    }
+                    if !report.summaries.is_empty() {
+                        exec.guard.set_effect(change > 0.0);
+                        trail.did(&report.ran, change > 0.0);
+                        let effect = if change > 0.0 { " -> screen changed" } else { " -> NO visible change" };
+                        let did = report.summaries.join(", ");
+                        trace.push(format!("{}. a closer look at the same thing | {did}{effect}", trace.len() + 1));
+                        history.push(format!("Step {step}, after a closer look: {did}{effect}"));
+                        if change > 0.0 {
+                            (missed_at, looks_left, blocked_streak, no_effect_streak) = (None, 2, 0, 0);
+                            crate::ollama::set_game_heat(0);
+                            exec.forget_aims();
+                            if is_single_click(&active_goal) {
+                                completed_cleanly = true;
+                                answer(state, lang, "تم الضغط.".into(), "Clicked.".into()).await;
+                                state.push_log("info", "✅ اكتملت المهمة.").await;
+                                break;
+                            }
+                            continue;
+                        }
+                        missed_at = Some(there);
+                    }
+                }
+            }
+            // Asked the same way it gives the same answer: each blocked repeat makes the next choice a little freer
+            crate::ollama::set_game_heat(blocked_streak.min(2));
+            if blocked_streak >= 4 || no_effect_streak >= 4 {
                 state.step_failed.store(true, Ordering::Relaxed);
                 let msg = match lang {
                     Language::Ar => "ما قدرت أكمل: الضغط ما غيّر شيء على الشاشة. جرّب توضح الأمر أكثر.",
@@ -1462,51 +1522,10 @@ pub(super) async fn run_single_task(
             } else if page_stuck {
                 notes.push("WARNING: the page did not move. It may be at its end, or the mouse was not over the part that scrolls. Do not scroll the same way there again.".to_string());
             } else if last_diff == Some(0.0) {
-                if let (true, Some(missed_pt)) = (no_effect_streak == 1, last_click) {
-                    if let Some(refined) = refine_missed_click_zoom(
-                        state,
-                        &model,
-                        use_llama_rt,
-                        &active_goal,
-                        missed_pt,
-                        kv_cache_tokens,
-                    )
-                    .await
-                    {
-                        match refined {
-                            Some((rx, ry))
-                                if (rx - missed_pt.0).abs().max((ry - missed_pt.1).abs()) >= 4 =>
-                            {
-                                notes.push(format!(
-                                    "ZOOM REFINEMENT: your click at ({},{}) missed slightly; zoomed inspection shows the exact target center is at ({rx},{ry}). Click ({rx},{ry}) now.",
-                                    missed_pt.0, missed_pt.1
-                                ));
-                            }
-                            None => {
-                                notes.push(format!(
-                                    "ZOOM CHECK: the target is NOT anywhere near ({},{}). Do NOT click that corner/area again — look at the opposite side of the window (remember RTL puts Close/buttons on the opposite side) or use a keyboard shortcut.",
-                                    missed_pt.0, missed_pt.1
-                                ));
-                            }
-                            _ => {
-                                notes.push(
-                                    "WARNING: the last action changed nothing on screen. Use a different target or method."
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    } else {
-                        notes.push(
-                            "WARNING: the last action changed nothing on screen. Use a different target or method."
-                                .to_string(),
-                        );
-                    }
-                } else {
-                    notes.push(
-                        "WARNING: the last action changed nothing on screen. Use a different target or method."
-                            .to_string(),
-                    );
-                }
+                notes.push("WARNING: the last action changed nothing on screen. Use a different target or method.".to_string());
+            }
+            if only_repeats && blocked_streak >= 2 || no_effect_streak >= 2 {
+                notes.push(OTHER_WAY.to_string());
             }
             if let Some(s) = search.as_ref().filter(|_| !exec.guard.has_typed()) {
                 notes.push(search_note(&s.query));
@@ -1592,6 +1611,8 @@ pub(super) async fn run_single_task(
         keep_way(state, my_gen, goal, trail).await;
     }
 
+    crate::ollama::set_game_heat(0);
+    exec.aim = None;
     // Stop background live vision capture so idle CPU stays ~0%
     state.live_vision.configure(false, 1280, 720, 85, false, false);
 
@@ -1604,62 +1625,14 @@ pub(super) async fn run_single_task(
     completed_cleanly
 }
 
-/// Crop & Zoom refinement after a missed click (`diff == 0.0`): inspects a sharp native-resolution
-/// `380x240` region around the failed click and maps any refined target back to full-monitor `(0..1000)`.
-/// Returns `Some(Some((x, y)))` when refined, `Some(None)` when the target is not in that region,
-/// or `None` if capture/model failed.
-pub(super) async fn refine_missed_click_zoom(
-    state: &Arc<AppState>,
-    model: &str,
-    use_llama_rt: bool,
-    goal: &str,
-    (cx, cy): (i32, i32),
-    kv: u32,
-) -> Option<Option<(i32, i32)>> {
-    let (px, py) = crate::screen::norm_to_px(cx, cy);
-    let (crop_b64, crop, mon) =
-        tokio::task::spawn_blocking(move || crate::screen::capture_zoom_crop(px, py, 380, 240))
-            .await
-            .ok()?
-            .ok()?;
-    let prompt = format!(
-        "This zoomed crop surrounds a missed click (marked by a red crosshair). Goal: \"{goal}\". \
-         If the target button/icon/element is visible inside this crop, return visible=true and its exact center (x,y) on a 0..1000 grid of THIS crop. \
-         If the target is NOT inside this crop, return visible=false with x=0,y=0. Respond JSON only."
-    );
-    let schema = serde_json::json!({
-        "type": "object",
-        "properties": {
-            "visible": { "type": "boolean" },
-            "x": { "type": "integer", "minimum": 0, "maximum": 1000 },
-            "y": { "type": "integer", "minimum": 0, "maximum": 1000 }
-        },
-        "required": ["visible", "x", "y"]
-    });
-    let val = if use_llama_rt {
-        state
-            .llama_omni
-            .look(&prompt, &[crop_b64], None, &schema)
-            .await
-            .ok()?
-    } else {
-        let msgs = serde_json::json!([{ "role": "user", "content": prompt, "images": [crop_b64] }]);
-        let raw = state
-            .ollama
-            .say(model, &msgs, Some(&schema), crate::llama_rt::size(kv))
-            .await
-            .ok()?;
-        serde_json::from_str::<serde_json::Value>(raw.trim()).ok()?
-    };
-    if !val["visible"].as_bool().unwrap_or(false) {
-        return Some(None);
-    }
-    let rx = val["x"].as_i64()?.clamp(0, 1000) as i32;
-    let ry = val["y"].as_i64()?.clamp(0, 1000) as i32;
-    let (abs_px, abs_py) = crate::screen::norm_to_px_in(rx, ry, crop);
-    Some(Some(crate::screen::px_to_norm_in(abs_px, abs_py, mon)))
-}
+/// For a model that is stuck on one click.
+const OTHER_WAY: &str = "Clicking there does not work. Do it WITHOUT that click: a keyboard shortcut of this program, tab or the arrow keys and then enter, its menu (alt) or its search box, or scroll to find the thing.";
 
+fn grid_rect(r: [i32; 4], mon: [i32; 4]) -> [i32; 4] {
+    let (x0, y0) = crate::screen::px_to_norm_in(r[0], r[1], mon);
+    let (x1, y1) = crate::screen::px_to_norm_in(r[2], r[3], mon);
+    [x0, y0, x1, y1]
+}
 /// Clicks a visible Start / Play / Restart button of the game in front, if Windows knows of one.
 pub(super) async fn press_start_button(state: &Arc<AppState>, my_gen: u64) -> bool {
     let windows = read_windows_within(1, Duration::from_millis(300), Duration::from_millis(600)).await;

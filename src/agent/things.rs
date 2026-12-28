@@ -124,6 +124,8 @@ pub(super) async fn run_act(state: &Arc<AppState>, my_gen: u64, goal: &str, run:
             return chat(state, my_gen, goal, "").await;
         }
         Run::System(req) => return run_system(state, lang, req).await,
+        Run::Chore(what, chore) => return Box::pin(run_chore(state, my_gen, goal, &what, chore)).await,
+        Run::Task(text) => return run_step(state, my_gen, &step(text), done_before).await,
         Run::Words(text) => return run_step(state, my_gen, &step(text), done_before).await,
         Run::Wait(d) => return run_step(state, my_gen, &Step { wait: Some(d), ..Default::default() }, done_before).await,
         Run::Game => return run_step(state, my_gen, &Step { text: goal.to_string(), game: true, ..Default::default() }, done_before).await,
